@@ -5,6 +5,7 @@ export const FLUXER_PERMISSIONS = {
   VIEW_CHANNEL: 1n << 10n,
   SEND_MESSAGES: 1n << 11n,
   ATTACH_FILES: 1n << 15n,
+  MANAGE_WEBHOOKS: 1n << 29n,
 } as const;
 
 export interface FluxerRoleLike {
@@ -95,6 +96,14 @@ export function computeFluxerChannelPermissions(input: {
 export function canManageFluxer(permissionBits: bigint): boolean {
   return (
     (permissionBits & FLUXER_PERMISSIONS.MANAGE_GUILD) !== 0n ||
+    (permissionBits & FLUXER_PERMISSIONS.ADMINISTRATOR) !== 0n
+  );
+}
+
+// Relayed webhook messages need Manage Webhooks in the target channel.
+export function canManageWebhooksFluxer(permissionBits: bigint): boolean {
+  return (
+    (permissionBits & FLUXER_PERMISSIONS.MANAGE_WEBHOOKS) !== 0n ||
     (permissionBits & FLUXER_PERMISSIONS.ADMINISTRATOR) !== 0n
   );
 }

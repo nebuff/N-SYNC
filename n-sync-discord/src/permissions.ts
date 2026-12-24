@@ -13,6 +13,14 @@ export function canManageGuild(permissions: DiscordPermissionLike | null | undef
   );
 }
 
+// Relayed webhook messages need Manage Webhooks in the target channel.
+export function canManageWebhooks(permissions: DiscordPermissionLike | null | undefined): boolean {
+  if (!permissions) return false;
+  return (
+    permissions.has(PermissionFlagsBits.ManageWebhooks) || permissions.has(PermissionFlagsBits.Administrator)
+  );
+}
+
 export function canViewAndSend(permissions: DiscordPermissionLike | null | undefined): {
   canView: boolean;
   canSend: boolean;

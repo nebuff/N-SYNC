@@ -18,14 +18,25 @@ import {
   RelayReceiver,
   relayTargets,
   sanitizeAttachmentName,
+  stripRelayDecorations,
   stripRelayTag,
+  WebhookFallbackError,
 } from "./core.js";
-import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
+import type {
+  Platform,
+  RelayAttachment,
+  RelayDestination,
+  RelayOutgoingFile,
+  RelayPayload,
+  RelayReply,
+} from "./core.js";
 import { executeCommand, parsePrefixInput } from "./commands.js";
 import { buildFluxerRelayEmbed, fluxerAvatarUrl } from "./embed.js";
+import { FluxerWebhookClient } from "./webhook.js";
 import type { CommandChannel, CommandContext, CommandInput } from "./commands.js";
 import {
   canManageFluxer,
+  canManageWebhooksFluxer,
   canViewAndSendFluxer,
   computeFluxerChannelPermissions,
   computeFluxerGuildPermissions,
@@ -150,6 +161,9 @@ interface FluxerGuildState {
 }
 
 const guilds = new Map<string, FluxerGuildState>();
+// channelId -> can the bot manage webhooks in this channel (from the last channel sync)
+const webhookAllowed = new Map<string, boolean>();
+let webhookClient: FluxerWebhookClient | null = null;
 let botUserId = "";
 
 async function syncGuild(guildId: string): Promise<void> {
@@ -196,6 +210,7 @@ async function syncGuild(guildId: string): Promise<void> {
       channelType: type,
     });
     const rights = canViewAndSendFluxer(bits);
+    webhookAllowed.set(String(channel.id), canManageWebhooksFluxer(bits));
     synced.push({
       channel_id: String(channel.id),
       name: channel.name ?? "",
@@ -214,19 +229,52 @@ async function syncGuild(guildId: string): Promise<void> {
   store.syncChannels({ platform, guildId, guildName: serverName, channels: synced });
 }
 
-async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
-  if (!enabled) throw new Error("fluxer service is disabled");
-  if (!endpoints) throw new Error("fluxer endpoints are not resolved yet");
+function recordRelayIds(payload: RelayPayload, targetChannelId: string, sentId: string): void {
+  const originKey = messageKey(payload.source, payload.source_message_id);
+  originToLocal.set(`${targetChannelId}:${originKey}`, sentId);
+  localToOrigin.set(`${targetChannelId}:${sentId}`, originKey);
+}
 
-  const targetChannelId = payload.target_channel_id;
-  const targetGuildId = payload.target_guild_id;
-  if (!targetChannelId || !targetGuildId) throw new Error("relay payload has no target channel");
+function safeFluxerFileName(name: string | undefined, fallback = "file"): string {
+  const clean = (name ?? "").replace(/[\\/\0]/g, "_").trim();
+  return clean.slice(0, 100) || fallback;
+}
 
-  const stored = store.getChannel(platform, targetGuildId, targetChannelId);
-  if (stored && (!stored.can_view || !stored.can_send)) {
-    console.warn(`[n-sync:fluxer] no view or send permission in channel ${targetChannelId}`);
-    return;
+async function sendRelayedWebhook(
+  payload: RelayPayload,
+  targetGuildId: string,
+  targetChannelId: string,
+): Promise<string> {
+  if (!webhookClient) throw new Error("fluxer webhook client is not ready");
+  const files: RelayOutgoingFile[] = [];
+  const extraLines: string[] = [];
+  for (const attachment of payload.attachments) {
+    try {
+      const file = await downloadAttachment(attachment.url);
+      const originalName = attachment.filename || filenameFromUrl(attachment.url);
+      const contentType = attachment.content_type || file.contentType || undefined;
+      files.push({
+        name: safeFluxerFileName(originalName),
+        data: file.data,
+        ...(contentType ? { contentType } : {}),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[n-sync:fluxer] could not copy attachment, sending link instead: ${message}`);
+      extraLines.push(attachment.url);
+    }
   }
+  return webhookClient.deliver(payload, targetGuildId, targetChannelId, files, {
+    maxLength: FLUXER_MAX_LENGTH,
+    ...(extraLines.length ? { extraLines } : {}),
+  });
+}
+
+// Fallback when the bot lacks Manage Webhooks or webhook creation fails: relay as an embed.
+async function sendRelayedEmbed(payload: RelayPayload): Promise<string> {
+  if (!endpoints) throw new Error("fluxer endpoints are not resolved yet");
+  const targetChannelId = payload.target_channel_id;
+  if (!targetChannelId) throw new Error("relay payload has no target channel");
 
   const downloaded: { blob: Blob; name: string; contentType: string | null }[] = [];
   const extraLines: string[] = [];
@@ -299,10 +347,38 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
 
   const sent = (await response.json()) as { id?: string };
   if (!sent.id) throw new Error("Fluxer send returned no message id");
+  return String(sent.id);
+}
 
-  const originKey = messageKey(payload.source, payload.source_message_id);
-  originToLocal.set(`${targetChannelId}:${originKey}`, sent.id);
-  localToOrigin.set(`${targetChannelId}:${sent.id}`, originKey);
+async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
+  if (!enabled) throw new Error("fluxer service is disabled");
+  if (!endpoints) throw new Error("fluxer endpoints are not resolved yet");
+
+  const targetChannelId = payload.target_channel_id;
+  const targetGuildId = payload.target_guild_id;
+  if (!targetChannelId || !targetGuildId) throw new Error("relay payload has no target channel");
+
+  const stored = store.getChannel(platform, targetGuildId, targetChannelId);
+  if (stored && (!stored.can_view || !stored.can_send)) {
+    console.warn(`[n-sync:fluxer] no view or send permission in channel ${targetChannelId}`);
+    return;
+  }
+
+  let sentId: string | undefined;
+  if (webhookClient && webhookAllowed.get(targetChannelId) !== false) {
+    try {
+      sentId = await sendRelayedWebhook(payload, targetGuildId, targetChannelId);
+    } catch (error) {
+      if (!(error instanceof WebhookFallbackError)) throw error;
+      console.warn(`[n-sync:fluxer] webhook relay failed, falling back to embed: ${error.message}`);
+    }
+  } else if (webhookClient) {
+    // Tell the channel once, then use the embed fallback so messages still arrive.
+    await webhookClient.notifyMissingPermission(targetChannelId);
+  }
+
+  if (!sentId) sentId = await sendRelayedEmbed(payload);
+  recordRelayIds(payload, targetChannelId, sentId);
 }
 
 async function relayPayload(payload: RelayPayload): Promise<void> {
@@ -379,9 +455,11 @@ interface ReplyQuote {
 }
 
 function quoteFromFluxerMessage(target: FluxerMessage): ReplyQuote {
+  // Relayed webhook messages carry the real sender in the webhook author name/avatar.
+  const isWebhook = Boolean(target.webhook_id);
   const embedded = (target.embeds ?? []).find((embed) => embed?.author?.name);
-  if (embedded?.author?.name) {
-    const text = stripRelayTag(embedded.description ?? "").trim();
+  if (!isWebhook && embedded?.author?.name) {
+    const text = stripRelayDecorations(embedded.description ?? "");
     const icon = embedded.author.icon_url ?? "";
     return {
       author_name: embedded.author.name,
@@ -389,7 +467,7 @@ function quoteFromFluxerMessage(target: FluxerMessage): ReplyQuote {
       ...(text ? { content: text } : {}),
     };
   }
-  const text = stripRelayTag(target.content ?? "").trim();
+  const text = stripRelayDecorations(target.content ?? "");
   const avatar = fluxerAuthorAvatar(target);
   return {
     author_name: fluxerAuthorName(target),
@@ -942,6 +1020,7 @@ async function main(): Promise<void> {
   if (!token) throw new Error("FLUXER_BOT_TOKEN is required when fluxer is enabled");
 
   endpoints = await resolveEndpoints();
+  webhookClient = new FluxerWebhookClient({ apiPublic: endpoints.apiPublic, token, store });
   console.log(`[n-sync:fluxer] API ${endpoints.apiPublic}, gateway ${endpoints.gateway}`);
 
   const gateway = new FluxerGateway(endpoints.gateway);

@@ -26,13 +26,16 @@ import {
   RelayReceiver,
   relayTargets,
   sanitizeAttachmentName,
+  stripRelayDecorations,
   stripRelayTag,
+  WebhookFallbackError,
 } from "./core.js";
-import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
+import type { Platform, RelayAttachment, RelayDestination, RelayOutgoingFile, RelayPayload, RelayReply } from "./core.js";
 import { executeCommand } from "./commands.js";
 import { buildDiscordRelayEmbed } from "./embed.js";
+import { createDiscordWebhookSender, safeAttachmentName } from "./webhook.js";
 import type { CommandChannel, CommandContext, CommandInput, CommandName } from "./commands.js";
-import { canManageGuild, canViewAndSend } from "./permissions.js";
+import { canManageGuild, canManageWebhooks, canViewAndSend } from "./permissions.js";
 import { Store } from "./store.js";
 import type { ChannelSyncInput } from "./store.js";
 
@@ -59,6 +62,10 @@ const dispatcher = new RelayDispatcher({
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
 });
+
+// Relayed messages go through a per-channel webhook named "N-SYNC" with the origin sender's
+// username and avatar. Embeds are the fallback when the bot lacks Manage Webhooks.
+const webhookSender = createDiscordWebhookSender(client, store);
 
 const receiver = new RelayReceiver({
   platform,
@@ -88,31 +95,44 @@ function isTextChannel(channel: GuildBasedChannel | unknown): channel is TextCha
   return candidate.isTextBased() && !candidate.isDMBased();
 }
 
-async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
-  if (!enabled) throw new Error("discord service is disabled");
-  if (!client.isReady()) throw new Error("discord client is not ready");
+function recordRelayIds(payload: RelayPayload, targetChannelId: string, sentId: string): void {
+  const originKey = messageKey(payload.source, payload.source_message_id);
+  originToLocal.set(`${targetChannelId}:${originKey}`, sentId);
+  localToOrigin.set(`${targetChannelId}:${sentId}`, originKey);
+}
 
-  const targetChannelId = payload.target_channel_id;
-  const targetGuildId = payload.target_guild_id;
-  if (!targetChannelId || !targetGuildId) throw new Error("relay payload has no target channel");
-
-  const channel = await client.channels.fetch(targetChannelId).catch(() => null);
-  if (!isTextChannel(channel)) {
-    console.warn(`[n-sync:discord] channel ${targetChannelId} is not a text channel the bot can see`);
-    return;
+async function sendRelayedWebhook(
+  payload: RelayPayload,
+  targetGuildId: string,
+  targetChannelId: string,
+): Promise<string> {
+  const files: RelayOutgoingFile[] = [];
+  const extraLines: string[] = [];
+  for (const attachment of payload.attachments) {
+    try {
+      const downloaded = await downloadAttachment(attachment.url);
+      const originalName = attachment.filename || filenameFromUrl(attachment.url);
+      const contentType = attachment.content_type || downloaded.contentType || undefined;
+      files.push({
+        name: safeAttachmentName(originalName),
+        data: downloaded.data,
+        ...(contentType ? { contentType } : {}),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[n-sync:discord] could not copy attachment, sending link instead: ${message}`);
+      extraLines.push(attachment.url);
+    }
   }
-  if (channel.guildId !== targetGuildId) {
-    console.warn(`[n-sync:discord] channel ${targetChannelId} is not in guild ${targetGuildId}`);
-    return;
-  }
+  return webhookSender.deliver(payload, targetGuildId, targetChannelId, files, {
+    maxLength: DISCORD_MAX_LENGTH,
+    ...(extraLines.length ? { extraLines } : {}),
+  });
+}
 
-  const me = channel.guild.members.me ?? (await channel.guild.members.fetchMe().catch(() => null));
-  const rights = canViewAndSend(me ? channel.permissionsFor(me) : null);
-  if (!rights.canView || !rights.canSend) {
-    console.warn(`[n-sync:discord] no view or send permission in channel ${targetChannelId}`);
-    return;
-  }
-
+// Fallback when the bot lacks Manage Webhooks or webhook creation fails: relay as an embed.
+async function sendRelayedEmbed(payload: RelayPayload, channel: TextChannel): Promise<string> {
+  const targetChannelId = channel.id;
   const files: AttachmentBuilder[] = [];
   const extraLines: string[] = [];
   let uploadedImageName: string | undefined;
@@ -151,10 +171,50 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     allowedMentions: { parse: [], repliedUser: false },
     ...(replyTarget ? { reply: { messageReference: replyTarget, failIfNotExists: false } } : {}),
   });
+  return sent.id;
+}
 
-  const originKey = messageKey(payload.source, payload.source_message_id);
-  originToLocal.set(`${targetChannelId}:${originKey}`, sent.id);
-  localToOrigin.set(`${targetChannelId}:${sent.id}`, originKey);
+async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
+  if (!enabled) throw new Error("discord service is disabled");
+  if (!client.isReady()) throw new Error("discord client is not ready");
+
+  const targetChannelId = payload.target_channel_id;
+  const targetGuildId = payload.target_guild_id;
+  if (!targetChannelId || !targetGuildId) throw new Error("relay payload has no target channel");
+
+  const channel = await client.channels.fetch(targetChannelId).catch(() => null);
+  if (!isTextChannel(channel)) {
+    console.warn(`[n-sync:discord] channel ${targetChannelId} is not a text channel the bot can see`);
+    return;
+  }
+  if (channel.guildId !== targetGuildId) {
+    console.warn(`[n-sync:discord] channel ${targetChannelId} is not in guild ${targetGuildId}`);
+    return;
+  }
+
+  const me = channel.guild.members.me ?? (await channel.guild.members.fetchMe().catch(() => null));
+  const permissions = me ? channel.permissionsFor(me) : null;
+  const rights = canViewAndSend(permissions);
+  if (!rights.canView || !rights.canSend) {
+    console.warn(`[n-sync:discord] no view or send permission in channel ${targetChannelId}`);
+    return;
+  }
+
+  let sentId: string | undefined;
+  if (canManageWebhooks(permissions)) {
+    try {
+      sentId = await sendRelayedWebhook(payload, targetGuildId, targetChannelId);
+    } catch (error) {
+      if (!(error instanceof WebhookFallbackError)) throw error;
+      console.warn(`[n-sync:discord] webhook relay failed, falling back to embed: ${error.message}`);
+    }
+  } else {
+    // Tell the channel once, then use the embed fallback so messages still arrive.
+    await webhookSender.notifyMissingPermission(targetChannelId);
+  }
+
+  if (!sentId) sentId = await sendRelayedEmbed(payload, channel);
+  recordRelayIds(payload, targetChannelId, sentId);
 }
 
 async function relayPayload(payload: RelayPayload): Promise<void> {
@@ -193,9 +253,11 @@ interface ReplyQuote {
 }
 
 function quoteFromDiscordMessage(referenced: Message): ReplyQuote {
+  // Relayed webhook messages carry the real sender in the webhook author name/avatar.
+  const isWebhook = Boolean(referenced.webhookId);
   const embedded = referenced.embeds?.find((embed) => embed.author?.name);
-  if (embedded?.author?.name) {
-    const text = stripRelayTag(embedded.description ?? "").trim();
+  if (!isWebhook && embedded?.author?.name) {
+    const text = stripRelayDecorations(embedded.description ?? "");
     const icon = embedded.author.iconURL ?? "";
     return {
       author_name: embedded.author.name,
@@ -203,7 +265,7 @@ function quoteFromDiscordMessage(referenced: Message): ReplyQuote {
       ...(text ? { content: text } : {}),
     };
   }
-  const text = stripRelayTag(referenced.content ?? "").trim();
+  const text = stripRelayDecorations(referenced.content ?? "");
   const avatar = referenced.author.displayAvatarURL({ extension: "png", size: 128 });
   return {
     author_name: referenced.author.displayName || referenced.author.username || "unknown",
