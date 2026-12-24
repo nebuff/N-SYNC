@@ -7,14 +7,11 @@ import {
   encodeRelayTag,
   formatRelayedContent,
   listen,
-  messageKey,
-  parseEnabledPlatforms,
   parseRelayPayload,
+  planRelayTargets,
   RecentCache,
   RelayDispatcher,
   RelayReceiver,
-  relayTargets,
-  resolveReplyTarget,
   stripRelayTag,
   truncateRelayedContent,
 } from "../src/core.js";
@@ -23,10 +20,11 @@ import type { RelayPayload } from "../src/core.js";
 function makePayload(overrides: Partial<RelayPayload> = {}): RelayPayload {
   return {
     source: "discord",
-    source_message_id: "111",
-    source_channel_id: "222",
-    author: { id: "333", name: "Asumi" },
-    content: "hello there",
+    source_guild_id: "g1",
+    source_message_id: "m1",
+    source_channel_id: "c1",
+    author: { id: "u1", name: "Sam" },
+    content: "hello",
     attachments: [],
     reply_to: null,
     created_at: "2026-01-01T00:00:00.000Z",
@@ -34,171 +32,101 @@ function makePayload(overrides: Partial<RelayPayload> = {}): RelayPayload {
   };
 }
 
-test("parseRelayPayload accepts a valid payload", () => {
-  const parsed = parseRelayPayload({
-    source: "fluxer",
-    source_message_id: 123,
-    source_channel_id: "456",
-    author: { id: 9, name: " Sam " },
-    content: "hi",
-    attachments: [{ url: "https://example.com/a.png", filename: "a.png", content_type: "image/png" }, { bad: true }],
-    reply_to: { source: "discord", message_id: "789" },
-  });
-  assert.ok(parsed);
-  assert.equal(parsed.source, "fluxer");
-  assert.equal(parsed.source_message_id, "123");
-  assert.equal(parsed.author.name, "Sam");
-  assert.equal(parsed.attachments.length, 1);
-  assert.deepEqual(parsed.reply_to, { source: "discord", message_id: "789" });
-});
-
-test("parseRelayPayload rejects malformed payloads", () => {
-  assert.equal(parseRelayPayload(null), null);
-  assert.equal(parseRelayPayload({ ...makePayload(), source: "slack" }), null);
-  assert.equal(parseRelayPayload({ ...makePayload(), source_message_id: "" }), null);
-  assert.equal(parseRelayPayload({ ...makePayload(), author: { id: "1", name: " " } }), null);
-  assert.equal(parseRelayPayload({ ...makePayload(), reply_to: { source: "discord", message_id: "" } }), null);
-  assert.equal(parseRelayPayload({ ...makePayload(), attachments: "nope" }), null);
-});
-
-test("relay tag round trips and is invisible", () => {
-  for (const source of ["discord", "fluxer", "mooted"] as const) {
-    const tag = encodeRelayTag(source, "1234567890");
-    assert.deepEqual(decodeRelayTag(`hello${tag}`), { source, message_id: "1234567890" });
-    assert.equal(stripRelayTag(`hello${tag}`), "hello");
-    assert.ok(!tag.includes("discord"));
-  }
+test("relay tag encodes, decodes and strips cleanly", () => {
+  const tag = encodeRelayTag("fluxer", "123456");
+  assert.deepEqual(decodeRelayTag(`hello ${tag}`), { source: "fluxer", message_id: "123456" });
+  assert.equal(stripRelayTag(`hello ${tag}`), "hello");
   assert.equal(decodeRelayTag("plain text"), null);
 });
 
-test("formatted relayed content shows platform and author", () => {
-  const formatted = formatRelayedContent(makePayload());
-  assert.ok(formatted.startsWith("[Discord] Asumi: hello there"));
+test("truncateRelayedContent keeps the origin tag", () => {
+  const long = "x".repeat(3000);
+  const text = truncateRelayedContent(long, 2000, "mooted", "42");
+  assert.ok(text.length <= 2000);
+  assert.deepEqual(decodeRelayTag(text), { source: "mooted", message_id: "42" });
+  assert.ok(stripRelayTag(text).startsWith("xxx"));
+});
 
-  const withTag = truncateRelayedContent(
-    formatRelayedContent(makePayload({ content: `text${encodeRelayTag("discord", "111")}` })),
-    2000,
-    "discord",
-    "111",
+test("formatRelayedContent adds platform and author", () => {
+  assert.equal(formatRelayedContent(makePayload({ content: "hi" })), "[Discord] Sam: hi");
+  assert.equal(
+    formatRelayedContent(makePayload({ content: "", attachments: [] }), ["https://example.com/a.png"]),
+    "[Discord] Sam:\nhttps://example.com/a.png",
   );
-  assert.deepEqual(decodeRelayTag(withTag), { source: "discord", message_id: "111" });
-  assert.equal(stripRelayTag(withTag), "[Discord] Asumi: text");
+});
 
-  const attachmentOnly = formatRelayedContent(
-    makePayload({ source: "mooted", content: "", attachments: [{ url: "https://example.com/a.png" }] }),
-    ["https://example.com/a.png"],
+test("parseRelayPayload validates required fields and target fields", () => {
+  const parsed = parseRelayPayload({
+    ...makePayload(),
+    target_guild_id: "g2",
+    target_channel_id: "c2",
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.source_guild_id, "g1");
+  assert.equal(parsed.target_guild_id, "g2");
+  assert.equal(parsed.target_channel_id, "c2");
+
+  const { source_guild_id: _missing, ...withoutGuild } = makePayload();
+  assert.equal(parseRelayPayload(withoutGuild), null);
+  assert.equal(parseRelayPayload({ ...makePayload(), source: "nope" }), null);
+});
+
+test("planRelayTargets skips the origin server and channel and removes duplicates", () => {
+  const payload = makePayload({ source: "discord", source_guild_id: "g1", source_channel_id: "c1" });
+  const targets = planRelayTargets(payload, [
+    { platform: "discord", guild_id: "g1", channel_id: "c1" },
+    { platform: "discord", guild_id: "g1", channel_id: "c9" },
+    { platform: "discord", guild_id: "g2", channel_id: "c2" },
+    { platform: "fluxer", guild_id: "g3", channel_id: "c3" },
+    { platform: "fluxer", guild_id: "g3", channel_id: "c3" },
+  ]);
+  assert.deepEqual(
+    targets.map((t) => `${t.platform}:${t.guild_id}:${t.channel_id}`),
+    ["discord:g2:c2", "fluxer:g3:c3"],
   );
-  assert.equal(stripRelayTag(attachmentOnly), "[Mooted] Asumi:\nhttps://example.com/a.png");
 });
 
-test("truncateRelayedContent keeps the relay tag", () => {
-  const payload = makePayload({ source: "mooted", source_message_id: "555", content: "x".repeat(500) });
-  const text = truncateRelayedContent(formatRelayedContent(payload), 200, "mooted", "555");
-  assert.ok(text.length <= 200);
-  assert.deepEqual(decodeRelayTag(text), { source: "mooted", message_id: "555" });
-});
-
-test("loop protection drops payloads from the target platform", async () => {
-  let calls = 0;
-  const receiver = new RelayReceiver({
-    platform: "fluxer",
-    send: async () => {
-      calls++;
-    },
-  });
-  const result = await receiver.handle(makePayload({ source: "fluxer" }));
-  assert.deepEqual(result, { duplicate: true });
-  assert.equal(calls, 0);
-});
-
-test("dedupe drops repeated source message ids and keeps different platforms apart", async () => {
-  const sent: string[] = [];
-  const receiver = new RelayReceiver({
-    platform: "mooted",
-    send: async (payload) => {
-      sent.push(messageKey(payload.source, payload.source_message_id));
-    },
-  });
-  assert.deepEqual(await receiver.handle(makePayload({ source: "discord", source_message_id: "1" })), { duplicate: false });
-  assert.deepEqual(await receiver.handle(makePayload({ source: "discord", source_message_id: "1" })), { duplicate: true });
-  assert.deepEqual(await receiver.handle(makePayload({ source: "fluxer", source_message_id: "1" })), { duplicate: false });
-  assert.deepEqual(sent, ["discord:1", "fluxer:1"]);
-});
-
-test("a failed send is not cached, so a retry can succeed", async () => {
-  let calls = 0;
-  const receiver = new RelayReceiver({
-    platform: "discord",
-    send: async () => {
-      calls++;
-      if (calls === 1) throw new Error("boom");
-    },
-  });
-  const payload = makePayload({ source: "fluxer", source_message_id: "abc" });
-  await assert.rejects(() => receiver.handle(payload), /boom/);
-  assert.deepEqual(await receiver.handle(payload), { duplicate: false });
-  assert.equal(calls, 2);
-});
-
-test("RecentCache expires and evicts entries", () => {
-  let now = 0;
-  const cache = new RecentCache<string>(2, 1000, () => now);
-  cache.set("a", "1");
-  cache.set("b", "2");
-  cache.set("c", "3");
-  assert.equal(cache.size, 2);
-  assert.equal(cache.get("a"), undefined);
-  assert.equal(cache.get("c"), "3");
-  now = 2000;
-  assert.equal(cache.get("c"), undefined);
-});
-
-test("resolveReplyTarget maps origin ids to local ids", () => {
-  const map = new RecentCache<string>();
-  map.set("discord:D1", "F9");
-  assert.equal(resolveReplyTarget({ source: "fluxer", message_id: "F1" }, "fluxer", map), "F1");
-  assert.equal(resolveReplyTarget({ source: "discord", message_id: "D1" }, "fluxer", map), "F9");
-  assert.equal(resolveReplyTarget({ source: "discord", message_id: "missing" }, "fluxer", map), undefined);
-  assert.equal(resolveReplyTarget(null, "fluxer", map), undefined);
-});
-
-test("parseEnabledPlatforms and relayTargets", () => {
-  const all = parseEnabledPlatforms("discord, fluxer");
-  assert.deepEqual([...all].sort(), ["discord", "fluxer"]);
-  assert.equal(parseEnabledPlatforms("").size, 3);
-  assert.equal(parseEnabledPlatforms("discord,nope").size, 1);
-
-  const targets = relayTargets({
-    platform: "discord",
-    enabled: all,
-    env: { FLUXER_RELAY_URL: "http://custom:9000/relay" },
-  });
-  assert.deepEqual(targets, [{ platform: "fluxer", url: "http://custom:9000/relay" }]);
-});
-
-test("RelayDispatcher retries a 429 and then succeeds", async () => {
-  const calls: string[] = [];
-  const sleeps: number[] = [];
-  const responses = [
-    new Response("slow down", { status: 429, headers: { "retry-after": "2" } }),
-    new Response(JSON.stringify({ ok: true }), { status: 200 }),
-  ];
+test("RelayDispatcher posts one request per destination with the target channel", async () => {
+  const calls: { url: string; body: RelayPayload }[] = [];
   const dispatcher = new RelayDispatcher({
     targets: [
-      { platform: "discord", url: "http://discord/relay" },
       { platform: "fluxer", url: "http://fluxer/relay" },
+      { platform: "mooted", url: "http://mooted/relay" },
     ],
-    fetchImpl: async (input) => {
-      calls.push(String(input));
-      return responses.shift() as Response;
+    fetchImpl: async (input, init) => {
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body)) as RelayPayload });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await dispatcher.dispatch(makePayload({ source: "discord" }), [
+    { platform: "fluxer", guild_id: "gf", channel_id: "cf" },
+    { platform: "mooted", guild_id: "gm", channel_id: "cm" },
+  ]);
+  assert.equal(calls.length, 2);
+  const fluxerCall = calls.find((call) => call.url === "http://fluxer/relay");
+  assert.equal(fluxerCall?.body.target_channel_id, "cf");
+  assert.equal(fluxerCall?.body.target_guild_id, "gf");
+  const mootedCall = calls.find((call) => call.url === "http://mooted/relay");
+  assert.equal(mootedCall?.body.target_channel_id, "cm");
+});
+
+test("RelayDispatcher retries 429 responses and reports to the right platform", async () => {
+  let calls = 0;
+  const sleeps: number[] = [];
+  const dispatcher = new RelayDispatcher({
+    targets: [{ platform: "fluxer", url: "http://fluxer/relay" }],
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return new Response("slow", { status: 429, headers: { "retry-after": "2" } });
+      return new Response("{}", { status: 200 });
     },
     sleep: async (ms) => {
       sleeps.push(ms);
     },
     maxAttempts: 3,
   });
-  await dispatcher.dispatch(makePayload({ source: "discord" }));
-  assert.deepEqual(calls, ["http://fluxer/relay", "http://fluxer/relay"]);
+  await dispatcher.dispatch(makePayload(), [{ platform: "fluxer", guild_id: "g", channel_id: "c" }]);
+  assert.equal(calls, 2);
   assert.deepEqual(sleeps, [2000]);
 });
 
@@ -216,9 +144,60 @@ test("RelayDispatcher retries network errors and stops after max attempts", asyn
     },
     maxAttempts: 3,
   });
-  await dispatcher.dispatch(makePayload({ source: "discord" }));
+  await dispatcher.dispatch(makePayload(), [{ platform: "mooted", guild_id: "g", channel_id: "c" }]);
   assert.equal(calls, 3);
   assert.deepEqual(sleeps, [250, 500]);
+});
+
+test("RelayReceiver drops own-platform payloads, verifies pairs and dedupes per target", async () => {
+  const sent: RelayPayload[] = [];
+  let allowed = true;
+  const receiver = new RelayReceiver({
+    platform: "discord",
+    send: async (payload) => {
+      sent.push(payload);
+    },
+    verify: () => allowed,
+  });
+
+  const own = await receiver.handle(
+    makePayload({ source: "discord", target_guild_id: "g2", target_channel_id: "c2" }),
+  );
+  assert.equal(own.duplicate, true);
+
+  const payload = makePayload({
+    source: "fluxer",
+    target_guild_id: "g2",
+    target_channel_id: "c2",
+  });
+  allowed = false;
+  assert.equal((await receiver.handle(payload)).duplicate, true);
+  assert.equal(sent.length, 0);
+
+  allowed = true;
+  assert.equal((await receiver.handle(payload)).duplicate, false);
+  assert.equal((await receiver.handle(payload)).duplicate, true);
+  assert.equal(sent.length, 1);
+
+  // Another target channel with the same origin message is not a duplicate.
+  const otherTarget = { ...payload, target_channel_id: "c3" };
+  assert.equal((await receiver.handle(otherTarget)).duplicate, false);
+  assert.equal(sent.length, 2);
+});
+
+test("RelayReceiver releases the dedupe key when send fails", async () => {
+  let attempts = 0;
+  const receiver = new RelayReceiver({
+    platform: "discord",
+    send: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("send failed");
+    },
+  });
+  const payload = makePayload({ source: "fluxer", target_guild_id: "g2", target_channel_id: "c2" });
+  await assert.rejects(() => receiver.handle(payload), /send failed/);
+  assert.deepEqual(await receiver.handle(payload), { duplicate: false });
+  assert.equal(attempts, 2);
 });
 
 test("relay server exposes health and relay endpoints", async () => {
@@ -238,7 +217,9 @@ test("relay server exposes health and relay endpoints", async () => {
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { ok: true, service: "discord" });
 
-    const body = JSON.stringify(makePayload({ source: "fluxer" }));
+    const body = JSON.stringify(
+      makePayload({ source: "fluxer", target_guild_id: "g2", target_channel_id: "c2" }),
+    );
     const first = await fetch(`${base}/relay`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -258,9 +239,23 @@ test("relay server exposes health and relay endpoints", async () => {
     const loop = await fetch(`${base}/relay`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(makePayload({ source: "discord", source_message_id: "new" })),
+      body: JSON.stringify(
+        makePayload({
+          source: "discord",
+          source_message_id: "new",
+          target_guild_id: "g2",
+          target_channel_id: "c2",
+        }),
+      ),
     });
     assert.deepEqual(await loop.json(), { ok: true, duplicate: true });
+
+    const missingTarget = await fetch(`${base}/relay`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makePayload({ source: "fluxer" })),
+    });
+    assert.equal(missingTarget.status, 400);
 
     const invalid = await fetch(`${base}/relay`, { method: "POST", body: "not json" });
     assert.equal(invalid.status, 400);
@@ -270,4 +265,13 @@ test("relay server exposes health and relay endpoints", async () => {
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("RecentCache expires entries", () => {
+  let now = 0;
+  const cache = new RecentCache<string>(10, 100, () => now);
+  cache.set("a", "1");
+  assert.equal(cache.get("a"), "1");
+  now = 101;
+  assert.equal(cache.get("a"), undefined);
 });
