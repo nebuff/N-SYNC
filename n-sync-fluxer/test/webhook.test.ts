@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   decodeRelayTag,
+  isRelayLoopMessage,
   splitMessageText,
   WebhookFallbackError,
   buildRelayWebhookParts,
@@ -42,6 +43,7 @@ interface RecordedRequest {
   url: string;
   method: string;
   authorization: string | null;
+  contentType: string | null;
   body: BodyInit | null | undefined;
   json?: Record<string, unknown>;
 }
@@ -49,10 +51,12 @@ interface RecordedRequest {
 function makeClient(handler: (request: RecordedRequest) => Response) {
   const store = new Store(new DatabaseSync(":memory:"));
   const requests: RecordedRequest[] = [];
+  const logs: string[] = [];
   const client = new FluxerWebhookClient({
     apiPublic: "https://api.fluxer.test",
     token: "bot-secret",
     store,
+    log: (line) => logs.push(line),
     fetchImpl: async (input, init) => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
       const body = init?.body ?? null;
@@ -60,6 +64,7 @@ function makeClient(handler: (request: RecordedRequest) => Response) {
         url: String(input),
         method: init?.method ?? "GET",
         authorization: headers.Authorization ?? headers.authorization ?? null,
+        contentType: headers["content-type"] ?? headers["Content-Type"] ?? (body instanceof FormData ? "multipart/form-data" : null),
         body,
       };
       if (typeof body === "string") request.json = JSON.parse(body) as Record<string, unknown>;
@@ -67,7 +72,7 @@ function makeClient(handler: (request: RecordedRequest) => Response) {
       return handler(request);
     },
   });
-  return { client, store, requests };
+  return { client, store, requests, logs };
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -92,11 +97,15 @@ test("Fluxer webhook creates one webhook per channel and reuses it", async () =>
   const create = requests[0];
   assert.equal(create.url, "https://api.fluxer.test/v1/channels/chan1/webhooks");
   assert.equal(create.authorization, "Bot bot-secret");
+  // Create body is only the name: no avatar hash or other field.
   assert.deepEqual(create.json, { name: "N-SYNC" });
+  assert.equal(create.contentType, "application/json");
 
   const execute = requests[1];
   assert.equal(execute.url, "https://api.fluxer.test/v1/webhooks/wh1/tok1?wait=true");
+  // Execute needs no bot auth and sends JSON.
   assert.equal(execute.authorization, null);
+  assert.equal(execute.contentType, "application/json");
   assert.equal(execute.json?.username, "Robin");
   assert.equal(execute.json?.avatar_url, "https://cdn.discordapp.com/avatars/1/hash.png");
   assert.ok(String(execute.json?.content).includes("hello from Discord"));
@@ -164,7 +173,14 @@ test("Fluxer webhook uploads files, draws the quote and splits long text with th
     lastContent = content;
   }
   for (const word of longBody.split(" ")) assert.ok(joined.includes(word));
-  assert.ok(lastContent.includes("-# via Discord"));
+  for (const request of executes) {
+    const payload =
+      request.body instanceof FormData
+        ? (JSON.parse(String(request.body.get("payload_json"))) as Record<string, unknown>)
+        : request.json;
+    assert.ok(!/via\s+(Discord|Fluxer|Mooted)/i.test(String(payload?.content ?? "")));
+  }
+  assert.ok(lastContent.length > 0);
 });
 
 test("Fluxer webhook is recreated after 404 and falls back with one notice on 403", async () => {
@@ -186,8 +202,10 @@ test("Fluxer webhook is recreated after 404 and falls back with one notice on 40
     assert.equal(isFluxerWebhookGone(new FluxerWebhookHttpError("x", 500)), false);
   }
   {
-    const { client, store, requests } = makeClient((request) => {
-      if (request.url.endsWith("/v1/channels/chan1/webhooks")) return jsonResponse({ code: "MISSING_PERMISSIONS" }, 403);
+    const { client, store, requests, logs } = makeClient((request) => {
+      if (request.url.endsWith("/v1/channels/chan1/webhooks")) {
+        return jsonResponse({ code: "MISSING_PERMISSIONS", message: "Missing Permissions" }, 403);
+      }
       if (request.url.endsWith("/v1/channels/chan1/messages")) return jsonResponse({ id: "notice" });
       return jsonResponse({}, 500);
     });
@@ -206,7 +224,45 @@ test("Fluxer webhook is recreated after 404 and falls back with one notice on 40
     assert.equal(store.getWebhook("fluxer", "g1", "chan1"), undefined);
     assert.equal(isFluxerWebhookForbidden(new FluxerWebhookHttpError("x", 403)), true);
     assert.equal(isFluxerWebhookForbidden(new FluxerWebhookHttpError("x", 500)), false);
+    // The log shows the real HTTP status and body, and names Manage Webhooks for a 403.
+    const failed = logs.find((line) => line.includes("webhook create failed"));
+    assert.ok(failed);
+    assert.ok(failed!.includes("status=403"));
+    assert.ok(failed!.includes("MISSING_PERMISSIONS"));
+    assert.ok(failed!.includes("Manage Webhooks"));
   }
+});
+
+test("Fluxer webhook logs execute failures and keeps string ids", async () => {
+  const { client, store, requests, logs } = makeClient((request) => {
+    if (request.url.endsWith("/v1/channels/chan1/webhooks")) {
+      // Numeric id in the response must still become a string in the URL and the database.
+      return jsonResponse({ id: 15013144000, token: "tok-num" });
+    }
+    if (request.url.includes("/webhooks/15013144000/tok-num?wait=true")) {
+      return jsonResponse({ code: "INVALID_FORM_BODY", message: "Invalid body" }, 400);
+    }
+    return jsonResponse({}, 500);
+  });
+  store.deleteWebhook("fluxer", "g1", "chan1");
+  await assert.rejects(
+    client.deliver(makePayload(), "g1", "chan1", [], { maxLength: 4000 }),
+    (error: unknown) => error instanceof WebhookFallbackError,
+  );
+  assert.equal(store.getWebhook("fluxer", "g1", "chan1")?.webhook_id, "15013144000");
+  assert.equal(typeof store.getWebhook("fluxer", "g1", "chan1")?.webhook_id, "string");
+  assert.ok(requests.some((r) => r.url === "https://api.fluxer.test/v1/webhooks/15013144000/tok-num?wait=true"));
+  const failed = logs.find((line) => line.includes("webhook send failed"));
+  assert.ok(failed);
+  assert.ok(failed!.includes("status=400"));
+  assert.ok(failed!.includes("INVALID_FORM_BODY"));
+});
+
+test("Loop protection skips Fluxer webhook, bot and system messages", () => {
+  assert.equal(isRelayLoopMessage({ webhook_id: "w1" }), true);
+  assert.equal(isRelayLoopMessage({ authorBot: true }), true);
+  assert.equal(isRelayLoopMessage({ system: true }), true);
+  assert.equal(isRelayLoopMessage({ webhook_id: null, authorBot: false, system: false }), false);
 });
 
 test("Fluxer webhook helpers and Manage Webhooks permission check", () => {

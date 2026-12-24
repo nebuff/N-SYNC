@@ -4,6 +4,7 @@ import {
   decodeRelayTagFromEmbeds,
   filenameFromUrl,
   isHttpUrl,
+  isRelayLoopMessage,
   listen,
   messageKey,
   parseEnabledPlatforms,
@@ -15,6 +16,7 @@ import {
   relayTargets,
   stripRelayDecorations,
   stripRelayTag,
+  WebhookFallbackError,
 } from "./core.js";
 import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
 import { executeCommand } from "./commands.js";
@@ -22,6 +24,7 @@ import { buildMootedRelayEmbed } from "./embed.js";
 import type { CommandChannel, CommandContext, CommandInput, CommandName } from "./commands.js";
 import { COMMAND_NAMES } from "./commands.js";
 import { MootedApiError, MootedClient } from "./client.js";
+import { MootedWebhookClient } from "./webhook.js";
 import type { MootedCommandDefinition, MootedEvent, MootedInteraction, MootedMessage } from "./client.js";
 import { canManageMooted, canViewAndSendMooted } from "./permissions.js";
 import { Store } from "./store.js";
@@ -29,6 +32,7 @@ import type { ChannelSyncInput } from "./store.js";
 
 const platform: Platform = "mooted";
 const MOOTED_MAX_LENGTH = 4000;
+const MOOTED_WEBHOOK_LENGTH = 2000;
 
 const enabledPlatforms = parseEnabledPlatforms();
 const enabled = enabledPlatforms.has(platform);
@@ -47,12 +51,51 @@ const dispatcher = new RelayDispatcher({
 });
 
 const client = new MootedClient({ token, baseUrl });
+// Relayed messages go through a per-channel webhook named "N-SYNC" with the origin sender's
+// username and avatar. Embeds are the fallback when the bot lacks Manage webhooks.
+const webhookClient = new MootedWebhookClient({ token, baseUrl, store });
 let botUserId = "";
 
 function toReplyId(value: string): number | undefined {
   if (!/^\d+$/.test(value)) return undefined;
   const numeric = Number(value);
   return Number.isSafeInteger(numeric) ? numeric : undefined;
+}
+
+// Mooted webhooks have no file upload field. Send attachments as links in the message content.
+async function sendRelayedWebhook(
+  payload: RelayPayload,
+  targetGuildId: string,
+  targetChannelId: string,
+): Promise<string> {
+  const extraLines: string[] = [];
+  for (const attachment of payload.attachments) {
+    if (!isHttpUrl(attachment.url)) continue;
+    const name = (attachment.filename || filenameFromUrl(attachment.url, "attachment")).replace(/[\[\]()]/g, "");
+    extraLines.push(`[${name || "attachment"}](${attachment.url.trim()})`);
+  }
+  return webhookClient.deliver(payload, targetGuildId, targetChannelId, [], {
+    maxLength: MOOTED_WEBHOOK_LENGTH,
+    ...(extraLines.length ? { extraLines } : {}),
+  });
+}
+
+// Fallback when the bot lacks Manage webhooks or webhook creation fails: relay as an embed.
+async function sendRelayedEmbed(
+  payload: RelayPayload,
+  targetChannelId: string,
+  replyToId?: number,
+): Promise<string> {
+  // Mooted has no attachment upload endpoint. The embed shows the first image by URL and
+  // links to the other files.
+  const embed = buildMootedRelayEmbed(payload);
+  const sent = await client.sendMessage(targetChannelId, {
+    embeds: [embed],
+    ...(replyToId != null ? { replyToId } : {}),
+    allowedMentions: { parse: [] },
+    idempotencyKey: `n-sync:${payload.source}:${payload.source_message_id}:${targetChannelId}`,
+  });
+  return String(sent.id);
 }
 
 async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
@@ -68,25 +111,25 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     return;
   }
 
-  // Mooted has no attachment upload endpoint. The embed shows the first image by URL and
-  // links to the other files.
-  const embed = buildMootedRelayEmbed(payload);
-
-  let replyToId: number | undefined;
-  if (payload.reply_to) {
-    const originKey = messageKey(payload.reply_to.source, payload.reply_to.message_id);
-    const target = originToLocal.get(`${targetChannelId}:${originKey}`);
-    if (target) replyToId = toReplyId(target);
+  let sentId: string | undefined;
+  try {
+    sentId = await sendRelayedWebhook(payload, targetGuildId, targetChannelId);
+  } catch (error) {
+    if (!(error instanceof WebhookFallbackError)) throw error;
+    console.warn(`[n-sync:mooted] webhook relay failed, falling back to embed: ${error.message}`);
   }
 
-  const sent = await client.sendMessage(targetChannelId, {
-    embeds: [embed],
-    ...(replyToId != null ? { replyToId } : {}),
-    allowedMentions: { parse: [] },
-    idempotencyKey: `n-sync:${payload.source}:${payload.source_message_id}:${targetChannelId}`,
-  });
+  if (!sentId) {
+    let replyToId: number | undefined;
+    if (payload.reply_to) {
+      const originKey = messageKey(payload.reply_to.source, payload.reply_to.message_id);
+      const target = originToLocal.get(`${targetChannelId}:${originKey}`);
+      if (target) replyToId = toReplyId(target);
+    }
+    sentId = await sendRelayedEmbed(payload, targetChannelId, replyToId);
+  }
 
-  const localId = String(sent.id);
+  const localId = sentId;
   const originKey = messageKey(payload.source, payload.source_message_id);
   originToLocal.set(`${targetChannelId}:${originKey}`, localId);
   localToOrigin.set(`${targetChannelId}:${localId}`, originKey);
@@ -128,8 +171,10 @@ interface ReplyQuote {
 }
 
 function quoteFromMootedMessage(target: MootedMessage): ReplyQuote {
+  // Relayed webhook messages carry the real sender in the webhook author name/avatar.
+  const isWebhook = target.webhookId != null && target.webhookId !== "";
   const embedded = (target.embeds ?? []).find((embed) => embed?.author?.name);
-  if (embedded?.author?.name) {
+  if (!isWebhook && embedded?.author?.name) {
     const text = stripRelayDecorations(embedded.description ?? "");
     const icon = embedded.author.icon_url ?? "";
     return {
@@ -167,8 +212,8 @@ async function handleMessageCreate(data: MootedMessage): Promise<void> {
 
     const author = data.author;
     if (!author) return;
-    const botFlag = author.bot as unknown;
-    if (botFlag === true || botFlag === 1 || botFlag === "1") return;
+    // Loop protection: skip webhook messages (N-SYNC's own relayed messages) and bot messages.
+    if (isRelayLoopMessage({ webhookId: data.webhookId, authorBot: author.bot as unknown })) return;
     const authorId = String(author.id ?? "");
     if (!authorId || (botUserId && authorId === botUserId)) return;
 

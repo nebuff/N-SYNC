@@ -16,6 +16,7 @@ import {
   filenameFromUrl,
   isHttpUrl,
   isImageAttachment,
+  isRelayLoopMessage,
   listen,
   messageKey,
   parseEnabledPlatforms,
@@ -289,9 +290,15 @@ async function fetchDiscordReplyQuote(message: Message, referencedId: string): P
 async function onMessageCreate(message: Message): Promise<void> {
   try {
     if (!message.guildId) return;
-    if (message.author.bot || message.author.system) return;
-    if (message.system) return;
-    if (message.webhookId) return;
+    // Loop protection: skip webhook messages (N-SYNC's own relayed messages), bots and system messages.
+    if (
+      isRelayLoopMessage({
+        webhookId: message.webhookId,
+        authorBot: message.author.bot,
+        system: message.author.system || message.system,
+      })
+    )
+      return;
     if (message.type !== MessageType.Default && message.type !== MessageType.Reply) return;
 
     const rawContent = message.content ?? "";

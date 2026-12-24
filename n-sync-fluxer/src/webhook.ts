@@ -12,6 +12,7 @@ export class FluxerWebhookHttpError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    readonly body?: string,
   ) {
     super(message);
     this.name = "FluxerWebhookHttpError";
@@ -37,6 +38,8 @@ export interface FluxerWebhookClientOptions {
   fetchImpl?: FluxerWebhookFetch;
   sleep?: (ms: number) => Promise<void>;
   maxAttempts?: number;
+  // Log line sink for failed create or execute calls. Defaults to console.warn.
+  log?: (line: string) => void;
 }
 
 // JSON body for one webhook part. username and avatar_url override the sender for this message
@@ -58,6 +61,7 @@ export class FluxerWebhookClient {
   private readonly fetchImpl: FluxerWebhookFetch;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly maxAttempts: number;
+  private readonly log: (line: string) => void;
   private readonly sender: RelayWebhookSender<WebhookRecord>;
 
   constructor(options: FluxerWebhookClientOptions) {
@@ -67,6 +71,7 @@ export class FluxerWebhookClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.maxAttempts = options.maxAttempts ?? 3;
+    this.log = options.log ?? ((line) => console.warn(line));
     this.sender = new RelayWebhookSender<WebhookRecord>({
       platform: "fluxer",
       store: this.store,
@@ -122,21 +127,36 @@ export class FluxerWebhookClient {
 
   private async errorFromResponse(response: Response, prefix: string): Promise<FluxerWebhookHttpError> {
     let code: string | undefined;
+    let raw = "";
     let detail = "";
     try {
-      const text = await response.text();
-      detail = text.slice(0, 200);
-      const body = JSON.parse(text) as { code?: string; message?: string; error?: string };
+      raw = (await response.text()).slice(0, 500);
+      detail = raw;
+      const body = JSON.parse(raw) as { code?: string; message?: string; error?: string };
       code = typeof body.code === "string" ? body.code : undefined;
-      detail = body.message ?? body.error ?? detail;
+      detail = body.message ?? body.error ?? raw;
     } catch {
       // Keep the raw text.
     }
-    return new FluxerWebhookHttpError(`${prefix}: HTTP ${response.status} ${detail}`.trim(), response.status, code);
+    const suffix = code && !detail.includes(code) ? ` ${code}` : "";
+    return new FluxerWebhookHttpError(
+      `${prefix}: HTTP ${response.status} ${detail}${suffix}`.trim(),
+      response.status,
+      code,
+      raw,
+    );
+  }
+
+  // Log the real status and body so a failed create or execute can be diagnosed from the logs.
+  private logFailure(prefix: string, error: FluxerWebhookHttpError, hint = ""): void {
+    const body = error.body ? ` body=${error.body}` : "";
+    const code = error.code ? ` code=${error.code}` : "";
+    this.log(`[n-sync:fluxer] ${prefix}: status=${error.status}${code}${body}${hint ? ` (${hint})` : ""}`);
   }
 
   private async createWebhook(channelId: string): Promise<{ record: WebhookRecord; target: WebhookRecord }> {
-    const url = `${this.apiPublic}/v1/channels/${encodeURIComponent(channelId)}/webhooks`;
+    // Fluxer create body is name plus optional base64 avatar. Send only the name.
+    const url = `${this.apiPublic}/v1/channels/${encodeURIComponent(String(channelId))}/webhooks`;
     const response = await this.request(
       url,
       { method: "POST", body: JSON.stringify({ name: FLUXER_WEBHOOK_NAME }) },
@@ -144,18 +164,31 @@ export class FluxerWebhookClient {
     );
     if (!response.ok) {
       const error = await this.errorFromResponse(response, "Fluxer webhook create failed");
-      if (response.status === 403 || response.status === 429) throw error;
-      // Any other failure falls back to embeds at the caller.
+      const hint =
+        response.status === 403
+          ? "the bot lacks Manage Webhooks in this channel or the guild; reauthorize the Fluxer app with Manage Webhooks"
+          : response.status === 400
+            ? "check the channel webhook limit or channel type"
+            : "";
+      this.logFailure("webhook create failed", error, hint);
       throw error;
     }
-    const data = (await response.json()) as { id?: string; token?: string };
-    if (!data.id || !data.token) throw new Error("Fluxer webhook create returned no id or token");
+    const data = (await response.json()) as { id?: string | number; token?: string };
+    if (data.id == null || data.id === "" || !data.token) {
+      const message = `Fluxer webhook create returned no id or token: HTTP ${response.status} body=${JSON.stringify(data).slice(0, 300)}`;
+      this.log(`[n-sync:fluxer] ${message}`);
+      throw new Error(message);
+    }
+    // Ids are snowflakes: always use strings in the execute URL.
     const record: WebhookRecord = { id: String(data.id), token: String(data.token) };
+    this.log(`[n-sync:fluxer] created webhook ${record.id} in channel ${channelId}`);
     return { record, target: record };
   }
 
   private async executeWebhook(record: WebhookRecord, request: WebhookSendRequest): Promise<{ id: string }> {
-    const url = `${this.apiPublic}/v1/webhooks/${encodeURIComponent(record.id)}/${encodeURIComponent(record.token)}?wait=true`;
+    const url = `${this.apiPublic}/v1/webhooks/${encodeURIComponent(String(record.id))}/${encodeURIComponent(
+      String(record.token),
+    )}?wait=true`;
     const body = fluxerWebhookBody(request);
     let response: Response;
     if (request.files.length) {
@@ -175,16 +208,27 @@ export class FluxerWebhookClient {
         })),
       };
       form.append("payload_json", JSON.stringify(meta));
+      // Execute takes no bot auth. multipart/form-data sets its own content type.
       response = await this.request(url, { method: "POST", body: form }, "none");
     } else {
+      // Execute takes no bot auth. JSON body with content-type: application/json.
       response = await this.request(url, { method: "POST", body: JSON.stringify(body) }, "none");
     }
     if (!response.ok) {
-      throw await this.errorFromResponse(response, "Fluxer webhook send failed");
+      const error = await this.errorFromResponse(response, "Fluxer webhook send failed");
+      this.logFailure("webhook send failed", error);
+      throw error;
     }
-    const sent = (await response.json()) as { id?: string };
-    if (!sent.id) throw new Error("Fluxer webhook send returned no message id");
-    return { id: String(sent.id) };
+    // wait=true returns 200 with the message. An empty body or missing id is still a sent message.
+    if (response.status === 204) return { id: "" };
+    const text = await response.text().catch(() => "");
+    if (!text) return { id: "" };
+    try {
+      const sent = JSON.parse(text) as { id?: string | number };
+      return { id: sent.id == null ? "" : String(sent.id) };
+    } catch {
+      return { id: "" };
+    }
   }
 
   private async notifyChannel(channelId: string): Promise<void> {
