@@ -34,6 +34,7 @@ export interface RelayReply {
 
 export interface RelayPayload {
   source: Platform;
+  source_guild_id: string;
   source_message_id: string;
   source_channel_id: string;
   author: { id: string; name: string };
@@ -41,6 +42,21 @@ export interface RelayPayload {
   attachments: RelayAttachment[];
   reply_to: RelayReply | null;
   created_at: string;
+  target_guild_id?: string;
+  target_channel_id?: string;
+}
+
+export interface ChannelTarget {
+  platform: Platform;
+  guild_id: string;
+  channel_id: string;
+  channel_name?: string;
+}
+
+export interface RelayDestination {
+  platform: Platform;
+  guild_id: string;
+  channel_id: string;
 }
 
 function toId(value: unknown): string {
@@ -54,9 +70,10 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
   const raw = input as Record<string, unknown>;
   if (!isPlatform(raw.source)) return null;
 
+  const sourceGuildId = toId(raw.source_guild_id);
   const sourceMessageId = toId(raw.source_message_id);
   const sourceChannelId = toId(raw.source_channel_id);
-  if (!sourceMessageId || !sourceChannelId) return null;
+  if (!sourceGuildId || !sourceMessageId || !sourceChannelId) return null;
 
   const authorRaw = raw.author;
   if (!authorRaw || typeof authorRaw !== "object") return null;
@@ -95,8 +112,12 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
   const createdAt =
     typeof raw.created_at === "string" && raw.created_at ? raw.created_at : new Date().toISOString();
 
+  const targetGuildId = toId(raw.target_guild_id);
+  const targetChannelId = toId(raw.target_channel_id);
+
   return {
     source: raw.source,
+    source_guild_id: sourceGuildId,
     source_message_id: sourceMessageId,
     source_channel_id: sourceChannelId,
     author: { id: toId(author.id) || "unknown", name: authorName },
@@ -104,6 +125,8 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
     attachments: attachments.slice(0, 10),
     reply_to: replyTo,
     created_at: createdAt,
+    ...(targetGuildId ? { target_guild_id: targetGuildId } : {}),
+    ...(targetChannelId ? { target_channel_id: targetChannelId } : {}),
   };
 }
 
@@ -252,6 +275,21 @@ export function resolveReplyTarget(
   return originToLocal.get(messageKey(reply.source, reply.message_id));
 }
 
+// Pick the paired channels to relay to. Never relay back to the origin server or channel.
+export function planRelayTargets(payload: RelayPayload, paired: ChannelTarget[]): ChannelTarget[] {
+  const seen = new Set<string>();
+  const targets: ChannelTarget[] = [];
+  for (const target of paired) {
+    if (target.platform === payload.source && target.guild_id === payload.source_guild_id) continue;
+    if (target.platform === payload.source && target.channel_id === payload.source_channel_id) continue;
+    const key = `${target.platform}:${target.guild_id}:${target.channel_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push(target);
+  }
+  return targets;
+}
+
 export function parseEnabledPlatforms(value: string | undefined = process.env.ENABLED_PLATFORMS): Set<Platform> {
   const parts = (value ?? "")
     .split(",")
@@ -320,26 +358,36 @@ export class RelayDispatcher {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly maxAttempts: number;
   private readonly timeoutMs: number;
+  private readonly urls = new Map<Platform, string>();
 
   constructor(private readonly options: RelayDispatcherOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.maxAttempts = options.maxAttempts ?? 3;
     this.timeoutMs = options.timeoutMs ?? 10_000;
+    for (const target of options.targets) this.urls.set(target.platform, target.url);
   }
 
-  async dispatch(payload: RelayPayload): Promise<void> {
-    const targets = this.options.targets.filter((target) => target.platform !== payload.source);
-    await Promise.all(targets.map((target) => this.deliver(target, payload)));
+  // Send one relay request per destination channel. Destinations on this platform are skipped.
+  async dispatch(payload: RelayPayload, destinations: RelayDestination[]): Promise<void> {
+    const remote = destinations.filter((dest) => dest.platform !== payload.source);
+    await Promise.all(remote.map((dest) => this.deliver(dest, payload)));
   }
 
-  private async deliver(target: RelayTarget, payload: RelayPayload): Promise<void> {
+  private async deliver(destination: RelayDestination, payload: RelayPayload): Promise<void> {
+    const url = this.urls.get(destination.platform);
+    if (!url) return;
+    const body: RelayPayload = {
+      ...payload,
+      target_guild_id: destination.guild_id,
+      target_channel_id: destination.channel_id,
+    };
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       try {
-        const response = await this.fetchImpl(target.url, {
+        const response = await this.fetchImpl(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(body),
           signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (response.ok) return;
@@ -350,7 +398,7 @@ export class RelayDispatcher {
           await this.sleep(delay);
           continue;
         }
-        console.error(`[n-sync] relay to ${target.platform} failed: HTTP ${response.status}`);
+        console.error(`[n-sync] relay to ${destination.platform} failed: HTTP ${response.status}`);
         return;
       } catch (error) {
         if (attempt < this.maxAttempts) {
@@ -358,7 +406,7 @@ export class RelayDispatcher {
           continue;
         }
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`[n-sync] relay to ${target.platform} failed: ${message}`);
+        console.error(`[n-sync] relay to ${destination.platform} failed: ${message}`);
         return;
       }
     }
@@ -368,6 +416,8 @@ export class RelayDispatcher {
 export interface RelayReceiverOptions {
   platform: Platform;
   send: (payload: RelayPayload) => Promise<void>;
+  // Check that the destination channel is still paired with the source channel.
+  verify?: (payload: RelayPayload) => Promise<boolean> | boolean;
   seen?: RecentCache<true>;
 }
 
@@ -375,10 +425,12 @@ export class RelayReceiver {
   private readonly seen: RecentCache<true>;
   private readonly platform: Platform;
   private readonly send: (payload: RelayPayload) => Promise<void>;
+  private readonly verify?: (payload: RelayPayload) => Promise<boolean> | boolean;
 
   constructor(options: RelayReceiverOptions) {
     this.platform = options.platform;
     this.send = options.send;
+    this.verify = options.verify;
     this.seen = options.seen ?? new RecentCache<true>();
   }
 
@@ -386,8 +438,21 @@ export class RelayReceiver {
     // Loop protection: never accept a payload that came from this platform.
     if (payload.source === this.platform) return { duplicate: true };
 
-    const key = messageKey(payload.source, payload.source_message_id);
+    const targetKey = payload.target_guild_id && payload.target_channel_id
+      ? `${payload.target_guild_id}:${payload.target_channel_id}`
+      : "";
+    const key = `${messageKey(payload.source, payload.source_message_id)}:${targetKey}`;
     if (this.seen.has(key)) return { duplicate: true };
+
+    if (this.verify) {
+      let ok = false;
+      try {
+        ok = await this.verify(payload);
+      } catch {
+        ok = false;
+      }
+      if (!ok) return { duplicate: true };
+    }
 
     this.seen.set(key, true);
     try {
@@ -454,6 +519,10 @@ export function createRelayServer(options: RelayServerOptions): Server {
         const payload = parseRelayPayload(json);
         if (!payload) {
           sendJson(400, { ok: false, error: "invalid relay payload" });
+          return;
+        }
+        if (!payload.target_channel_id || !payload.target_guild_id) {
+          sendJson(400, { ok: false, error: "missing target channel" });
           return;
         }
         const result = await options.receiver.handle(payload);
