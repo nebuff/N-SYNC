@@ -159,5 +159,3 @@ Each service exposes a health endpoint:
 
 n/sync works across platforms. Add the bot to each server or community you want to link.
 
-## Notes
-
