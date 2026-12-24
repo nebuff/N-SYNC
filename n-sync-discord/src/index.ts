@@ -11,22 +11,26 @@ import type { ChatInputCommandInteraction, Guild, GuildBasedChannel, Message, Te
 import {
   createRelayServer,
   decodeRelayTag,
+  decodeRelayTagFromEmbeds,
   downloadAttachment,
   filenameFromUrl,
-  formatRelayedContent,
+  isHttpUrl,
+  isImageAttachment,
   listen,
   messageKey,
   parseEnabledPlatforms,
+  parseMessageKey,
   planRelayTargets,
   RecentCache,
   RelayDispatcher,
   RelayReceiver,
   relayTargets,
+  sanitizeAttachmentName,
   stripRelayTag,
-  truncateRelayedContent,
 } from "./core.js";
 import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
 import { executeCommand } from "./commands.js";
+import { buildDiscordRelayEmbed } from "./embed.js";
 import type { CommandChannel, CommandContext, CommandInput, CommandName } from "./commands.js";
 import { canManageGuild, canViewAndSend } from "./permissions.js";
 import { Store } from "./store.js";
@@ -111,11 +115,18 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
 
   const files: AttachmentBuilder[] = [];
   const extraLines: string[] = [];
+  let uploadedImageName: string | undefined;
+  let imageCandidateUsed = false;
   for (const attachment of payload.attachments) {
+    const isImage = isImageAttachment(attachment);
+    const isEmbeddedImage = isImage && !imageCandidateUsed;
+    if (isImage) imageCandidateUsed = true;
     try {
       const downloaded = await downloadAttachment(attachment.url);
-      const name = attachment.filename || filenameFromUrl(attachment.url);
+      const originalName = attachment.filename || filenameFromUrl(attachment.url);
+      const name = isEmbeddedImage ? sanitizeAttachmentName(originalName, "image") : originalName;
       files.push(new AttachmentBuilder(downloaded.data, { name }));
+      if (isEmbeddedImage) uploadedImageName = name;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[n-sync:discord] could not copy attachment, sending link instead: ${message}`);
@@ -129,15 +140,13 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     replyTarget = originToLocal.get(`${targetChannelId}:${originKey}`);
   }
 
-  const text = truncateRelayedContent(
-    formatRelayedContent(payload, extraLines),
-    DISCORD_MAX_LENGTH,
-    payload.source,
-    payload.source_message_id,
-  );
+  const embed = buildDiscordRelayEmbed(payload, {
+    ...(uploadedImageName ? { uploadedImageName } : {}),
+    ...(extraLines.length ? { extraLines } : {}),
+  });
 
   const sent = await channel.send({
-    content: text,
+    embeds: [embed],
     files,
     allowedMentions: { parse: [], repliedUser: false },
     ...(replyTarget ? { reply: { messageReference: replyTarget, failIfNotExists: false } } : {}),
@@ -177,7 +186,45 @@ async function relayPayload(payload: RelayPayload): Promise<void> {
   await Promise.all([...localSends, dispatcher.dispatch(payload, remote)]);
 }
 
-function onMessageCreate(message: Message): void {
+interface ReplyQuote {
+  author_name?: string;
+  author_avatar_url?: string;
+  content?: string;
+}
+
+function quoteFromDiscordMessage(referenced: Message): ReplyQuote {
+  const embedded = referenced.embeds?.find((embed) => embed.author?.name);
+  if (embedded?.author?.name) {
+    const text = stripRelayTag(embedded.description ?? "").trim();
+    const icon = embedded.author.iconURL ?? "";
+    return {
+      author_name: embedded.author.name,
+      ...(isHttpUrl(icon) ? { author_avatar_url: icon } : {}),
+      ...(text ? { content: text } : {}),
+    };
+  }
+  const text = stripRelayTag(referenced.content ?? "").trim();
+  const avatar = referenced.author.displayAvatarURL({ extension: "png", size: 128 });
+  return {
+    author_name: referenced.author.displayName || referenced.author.username || "unknown",
+    ...(isHttpUrl(avatar) ? { author_avatar_url: avatar } : {}),
+    ...(text ? { content: text } : {}),
+  };
+}
+
+async function fetchDiscordReplyQuote(message: Message, referencedId: string): Promise<ReplyQuote | null> {
+  try {
+    const referenced = await message.channel.messages.fetch(referencedId).catch(() => null);
+    if (!referenced) return null;
+    return quoteFromDiscordMessage(referenced);
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    console.warn(`[n-sync:discord] could not read the replied-to message: ${text}`);
+    return null;
+  }
+}
+
+async function onMessageCreate(message: Message): Promise<void> {
   try {
     if (!message.guildId) return;
     if (message.author.bot || message.author.system) return;
@@ -186,8 +233,8 @@ function onMessageCreate(message: Message): void {
     if (message.type !== MessageType.Default && message.type !== MessageType.Reply) return;
 
     const rawContent = message.content ?? "";
-    // Loop protection: tagged messages were relayed by N-SYNC. Never relay them again.
-    if (decodeRelayTag(rawContent)) return;
+    // Loop protection: tagged messages and tagged embeds were relayed by N-SYNC. Never relay them again.
+    if (decodeRelayTag(rawContent) || decodeRelayTagFromEmbeds(message.embeds)) return;
 
     const content = stripRelayTag(rawContent).trim();
     const attachments: RelayAttachment[] = [...message.attachments.values()].map((attachment) => ({
@@ -205,17 +252,15 @@ function onMessageCreate(message: Message): void {
     const referencedId = message.reference?.messageId;
     if (referencedId) {
       const originKey = localToOrigin.get(`${message.channelId}:${referencedId}`);
-      if (originKey) {
-        const separator = originKey.indexOf(":");
-        replyTo = {
-          source: originKey.slice(0, separator) as Platform,
-          message_id: originKey.slice(separator + 1),
-        };
-      } else {
-        replyTo = { source: platform, message_id: referencedId };
-      }
+      const base = (originKey ? parseMessageKey(originKey) : null) ?? {
+        source: platform,
+        message_id: referencedId,
+      };
+      const quote = await fetchDiscordReplyQuote(message, referencedId);
+      replyTo = { ...base, ...(quote ?? {}) };
     }
 
+    const avatarUrl = message.author.displayAvatarURL({ extension: "png", size: 128 });
     const payload: RelayPayload = {
       source: platform,
       source_guild_id: message.guildId,
@@ -224,6 +269,7 @@ function onMessageCreate(message: Message): void {
       author: {
         id: message.author.id,
         name: message.author.displayName || message.author.username || "unknown",
+        ...(isHttpUrl(avatarUrl) ? { avatar_url: avatarUrl } : {}),
       },
       content,
       attachments,
@@ -413,7 +459,11 @@ async function main(): Promise<void> {
   if (!enabled) return;
   if (!token) throw new Error("DISCORD_BOT_TOKEN is required when discord is enabled");
 
-  client.on(Events.MessageCreate, onMessageCreate);
+  client.on(Events.MessageCreate, (message) => {
+    void onMessageCreate(message).catch((error) => {
+      console.error(`[n-sync:discord] failed to handle message: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  });
   client.on(Events.InteractionCreate, (interaction) => {
     if (interaction.isChatInputCommand()) {
       void onInteractionCreate(interaction).catch((error) => {

@@ -1,21 +1,23 @@
 import {
   createRelayServer,
   decodeRelayTag,
+  decodeRelayTagFromEmbeds,
   filenameFromUrl,
-  formatRelayedContent,
+  isHttpUrl,
   listen,
   messageKey,
   parseEnabledPlatforms,
+  parseMessageKey,
   planRelayTargets,
   RecentCache,
   RelayDispatcher,
   RelayReceiver,
   relayTargets,
   stripRelayTag,
-  truncateRelayedContent,
 } from "./core.js";
 import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
 import { executeCommand } from "./commands.js";
+import { buildMootedRelayEmbed } from "./embed.js";
 import type { CommandChannel, CommandContext, CommandInput, CommandName } from "./commands.js";
 import { COMMAND_NAMES } from "./commands.js";
 import { MootedApiError, MootedClient } from "./client.js";
@@ -65,14 +67,9 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     return;
   }
 
-  // Mooted has no attachment upload endpoint, so attachment links go in the text.
-  const extraLines = payload.attachments.map((attachment) => attachment.url);
-  const content = truncateRelayedContent(
-    formatRelayedContent(payload, extraLines),
-    MOOTED_MAX_LENGTH,
-    payload.source,
-    payload.source_message_id,
-  );
+  // Mooted has no attachment upload endpoint. The embed shows the first image by URL and
+  // links to the other files.
+  const embed = buildMootedRelayEmbed(payload);
 
   let replyToId: number | undefined;
   if (payload.reply_to) {
@@ -82,7 +79,7 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
   }
 
   const sent = await client.sendMessage(targetChannelId, {
-    content,
+    embeds: [embed],
     ...(replyToId != null ? { replyToId } : {}),
     allowedMentions: { parse: [] },
     idempotencyKey: `n-sync:${payload.source}:${payload.source_message_id}:${targetChannelId}`,
@@ -123,7 +120,43 @@ async function relayPayload(payload: RelayPayload): Promise<void> {
   await Promise.all([...localSends, dispatcher.dispatch(payload, remote)]);
 }
 
-function handleMessageCreate(data: MootedMessage): void {
+interface ReplyQuote {
+  author_name?: string;
+  author_avatar_url?: string;
+  content?: string;
+}
+
+function quoteFromMootedMessage(target: MootedMessage): ReplyQuote {
+  const embedded = (target.embeds ?? []).find((embed) => embed?.author?.name);
+  if (embedded?.author?.name) {
+    const text = stripRelayTag(embedded.description ?? "").trim();
+    const icon = embedded.author.icon_url ?? "";
+    return {
+      author_name: embedded.author.name,
+      ...(isHttpUrl(icon) ? { author_avatar_url: icon } : {}),
+      ...(text ? { content: text } : {}),
+    };
+  }
+  const author = target.author;
+  const text = stripRelayTag(target.content ?? "").trim();
+  return {
+    author_name: author?.displayName || author?.username || "unknown",
+    ...(isHttpUrl(author?.avatarUrl) ? { author_avatar_url: author.avatarUrl } : {}),
+    ...(text ? { content: text } : {}),
+  };
+}
+
+async function fetchMootedReplyQuote(channelId: string, messageId: string): Promise<ReplyQuote | null> {
+  try {
+    return quoteFromMootedMessage(await client.getMessage(channelId, messageId));
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    console.warn(`[n-sync:mooted] could not read the replied-to message: ${text}`);
+    return null;
+  }
+}
+
+async function handleMessageCreate(data: MootedMessage): Promise<void> {
   try {
     if (!data || typeof data !== "object") return;
     if (data.communityId == null) return;
@@ -139,8 +172,8 @@ function handleMessageCreate(data: MootedMessage): void {
     if (!authorId || (botUserId && authorId === botUserId)) return;
 
     const rawContent = data.content ?? "";
-    // Loop protection: tagged messages were relayed by N-SYNC. Never relay them again.
-    if (decodeRelayTag(rawContent)) return;
+    // Loop protection: tagged messages and tagged embeds were relayed by N-SYNC. Never relay them again.
+    if (decodeRelayTag(rawContent) || decodeRelayTagFromEmbeds(data.embeds)) return;
     const content = stripRelayTag(rawContent).trim();
 
     const attachments: RelayAttachment[] = (data.attachments ?? [])
@@ -161,15 +194,12 @@ function handleMessageCreate(data: MootedMessage): void {
     if (data.replyToId != null) {
       const referencedId = String(data.replyToId);
       const originKey = localToOrigin.get(`${channelId}:${referencedId}`);
-      if (originKey) {
-        const separator = originKey.indexOf(":");
-        replyTo = {
-          source: originKey.slice(0, separator) as Platform,
-          message_id: originKey.slice(separator + 1),
-        };
-      } else {
-        replyTo = { source: platform, message_id: referencedId };
-      }
+      const base = (originKey ? parseMessageKey(originKey) : null) ?? {
+        source: platform,
+        message_id: referencedId,
+      };
+      const quote = await fetchMootedReplyQuote(channelId, referencedId);
+      replyTo = { ...base, ...(quote ?? {}) };
     }
 
     const payload: RelayPayload = {
@@ -180,6 +210,7 @@ function handleMessageCreate(data: MootedMessage): void {
       author: {
         id: authorId,
         name: author.displayName || author.username || "unknown",
+        ...(isHttpUrl(author.avatarUrl) ? { avatar_url: author.avatarUrl } : {}),
       },
       content,
       attachments,
@@ -431,7 +462,7 @@ function handleEvent(event: MootedEvent): void {
   const data = (event.data ?? {}) as Record<string, unknown>;
   switch (event.type) {
     case "MESSAGE_CREATE":
-      handleMessageCreate(data as unknown as MootedMessage);
+      void handleMessageCreate(data as unknown as MootedMessage);
       break;
     case "INTERACTION_CREATE":
       void handleInteraction(data as unknown as MootedInteraction);

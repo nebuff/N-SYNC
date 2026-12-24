@@ -318,7 +318,7 @@ export class MootedClient {
     );
   }
 
-  getUser(channelId: number | string, messageId: number | string): Promise<MootedMessage> {
+  getMessage(channelId: number | string, messageId: number | string): Promise<MootedMessage> {
     return this.request<MootedMessage>(
       `/channels/${encodeURIComponent(String(channelId))}/messages/${encodeURIComponent(String(messageId))}`,
     );
