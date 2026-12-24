@@ -1,167 +1,131 @@
 # n/sync
 
-n/sync links Discord, Fluxer, and Mooted servers so messages flow between paired channels.
 
-It runs as three services:
-- `n-sync-discord` — Discord bot and relay server
-- `n-sync-fluxer` — Fluxer bot and relay server
-- `n-sync-mooted` — Mooted bot and relay server
-
-Each service talks to the others over HTTP relay endpoints.
-
-## Quick start
-
-1. Set the bot token for each platform you want to run.
-2. Set `DB_PATH` to the same file for all services.
-3. Start each service. Default ports are:
-   - Discord: `3001`
-   - Fluxer: `3002`
-   - Mooted: `3003`
-
-Example:
-
-```bash
-DB_PATH=/data/n-sync.db \
-DISCORD_BOT_TOKEN=... \
-FLUXER_BOT_TOKEN=... \
-MOOTED_BOT_TOKEN=... \
-n-sync-discord &
-n-sync-fluxer &
-n-sync-mooted &
-```
-
-Each service exposes a health endpoint:
-- `http://localhost:3001/health`
-- `http://localhost:3002/health`
-- `http://localhost:3003/health`
-
-## Environment variables
-
-### Shared
-
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `DB_PATH` | `/data/n-sync.db` | SQLite database used by all services |
-| `ENABLED_PLATFORMS` | all three | Comma-separated list: `discord,fluxer,mooted` |
-
-### Discord
-
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `DISCORD_BOT_TOKEN` | — | Required when Discord is enabled |
-| `DISCORD_PORT` | `3001` | Health/relay server port |
-| `DISCORD_RELAY_URL` | `http://discord:3001/relay` | Where other services send Discord relays |
-
-### Fluxer
-
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `FLUXER_BOT_TOKEN` | — | Required when Fluxer is enabled |
-| `FLUXER_PORT` | `3002` | Health/relay server port |
-| `FLUXER_RELAY_URL` | `http://fluxer:3002/relay` | Where other services send Fluxer relays |
-| `FLUXER_API_URL` | from discovery | Override Fluxer API URL |
-| `FLUXER_GATEWAY_URL` | from discovery | Override Fluxer gateway URL |
-| `FLUXER_INSTANCE_URL` | `https://fluxer.app` | Used to discover API and gateway when no override is set |
-| `FLUXER_MEDIA_URL` | `https://fluxerusercontent.com` | Media URL for attachments |
-| `FLUXER_STATIC_CDN_URL` | `https://fluxerstatic.com` | Static CDN URL |
+## Invite the bot
 
 ### Mooted
+https://mooted.app/developers/authorize?application_id=93a9a0e5317170e343d9bcb8&permissions=viewChannel%2CreadHistory%2CsendMessages%2CaddReactions%2CmanageWebhooks%2CmanageCommunity
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `MOOTED_BOT_TOKEN` | — | Required when Mooted is enabled |
-| `MOOTED_PORT` | `3003` | Health/relay server port |
-| `MOOTED_RELAY_URL` | `http://mooted:3003/relay` | Where other services send Mooted relays |
-| `MOOTED_API_URL` | `https://mooted.app/api/v1` | Mooted API base URL |
+### Fluxer
+https://fluxer.com/oauth2/authorize?client_id=1585493853610184708&scope=bot&permissions=536988704
 
-## Linking servers
+### Discord
+https://discord.com/oauth2/authorize?client_id=1585454965139308657&permissions=275414894624&integration_type=0&scope=bot+applications.commands
 
-Two servers are linked with a one-time code.
+## What it does
 
-### Slash command mode
-
-On Discord and Mooted, n/sync uses slash commands. On Fluxer, it uses a `!` prefix.
-
-| Command | Permission | Description |
-| --- | --- | --- |
-| `/link` | Manage Server | Create a link code, or enter a code from another server |
-| `/link <code>` | Manage Server | Link this server to the server that generated `code` |
-| `/unlink` | Manage Server | Unlink this server from its linked servers |
-| `/status` | None | Show linked servers and paired channels |
-| `/pair` | Manage Server | Pair a local channel with a channel on a linked server |
-| `/pair <channel> <target>` | Manage Server | Pair a specific local channel with a named remote channel |
-| `/unpair` | Manage Server | Unpair the current channel |
-| `/unpair <channel>` | Manage Server | Unpair a specific channel |
-
-### Prefix command mode (Fluxer)
-
-On Fluxer, the same commands work as `!link`, `!unlink`, `!status`, `!pair`, and `!unpair`.
-
-### Link codes
-
-- `/link` with no code creates a new link code.
-- The code expires in 5 minutes.
-- Use `/link <code>` on the other server to complete the link.
-- A code works once.
-- Same-name text channels are paired automatically after linking.
-
-## Pairing channels
-
-After linking:
-
-- `/pair` pairs the current channel with the same-named channel on a linked server.
-- `/pair <channel> <target>` pairs a specific local channel with a named remote channel.
-- `/unpair` removes the current channel from pairing.
-- `/unpair <channel>` removes a specific channel from pairing.
-- `/status` lists linked servers and all current channel pairs.
-
-Pairing is bidirectional. Linked servers can share more than two channels.
-
-## Message relay
-
-When a message arrives in a paired channel:
-
-- The message is relayed to every paired channel on linked servers.
-- The origin sender name, avatar, text, attachments, and one level of reply context are preserved.
-- Replies to paired messages try to quote the original message.
-- Relayed messages are tagged invisibly so they are never relayed again.
-- Bot, webhook, and system messages are not relayed.
-
-Attachments:
-- Discord and Fluxer copy attachments into the target message when possible.
-- If an attachment cannot be copied, n/sync sends the attachment URL in the message instead.
-- Mooted webhooks cannot upload files, so attachments are sent as links.
-
-Delivery path:
-- n/sync first tries to send through a per-channel webhook named `N-SYNC`.
-- If webhook creation or sending fails, it falls back to an embed or a direct message.
-- Delivery choice depends on the target platform's webhook permission and API.
+- Link servers from different platforms.
+- Pair channels across linked servers.
+- Relay messages from one paired channel to the others.
+- Keep the sender name, avatar, text, attachments, and one level of reply context.
 
 ## Permissions
 
-### Bot needs
+When you invite the bot, give it these permissions:
 
-- View channels and send messages in the channels you want to relay.
-- Manage Server to create link codes and pair channels.
-- Manage Webhooks for the webhook delivery path.
-- Message Content intent on Discord so message text is read.
+- View channels
+- Send messages
+- Read message history
+- Add reactions
+- Manage webhooks
+- Manage server
 
-### Channel filtering
+Manage Server is needed to create link codes and pair channels. View and send are needed in every channel you want to relay.
 
-- Channels the bot cannot view or send in are skipped during relay.
-- Channel list is synced when the bot starts and on channel create/update/delete events.
+On Discord, also turn on the Message Content intent so the bot can read message text.
 
-## Relay endpoints
+## Commands
 
-Each service exposes one relay endpoint for the other services:
+n/sync uses slash commands on Discord and Mooted. It uses `!` prefix commands on Fluxer.
 
-- Discord: `POST /relay`
-- Fluxer: `POST /relay`
-- Mooted: `POST /relay`
+### Link
 
-The payload is JSON. See `src/core.ts` for the relay payload shape.
+Create a link code or join a server with a code.
 
-## Build and run
+- `/link` — make a new link code for this server
+- `/link <code>` — link this server to the server that made the code
+
+Link codes expire in 5 minutes. A code works once.
+
+### Unlink
+
+- `/unlink` — unlink this server from its linked servers
+
+### Status
+
+- `/status` — show linked servers and paired channels
+
+### Pair
+
+Pair a local channel with a channel on a linked server. Same-named channels are paired automatically after linking.
+
+- `/pair` — pair the current channel with the same-named channel on a linked server
+- `/pair <channel> <target>` — pair a specific local channel with a named remote channel
+
+### Unpair
+
+- `/unpair` — unpair the current channel
+- `/unpair <channel>` — unpair a specific channel
+
+## How relay works
+
+When a message is sent in a paired channel:
+
+- The message is relayed to the paired channels on the linked servers.
+- Replies include a quote of the original message when possible.
+- Bot, webhook, and system messages are not relayed.
+- Relayed messages are marked internally so they are never relayed again.
+
+Attachments:
+
+- Discord and Fluxer copy attachments into the target message when they can.
+- If an attachment cannot be copied, n/sync sends the attachment link instead.
+- Mooted webhooks cannot upload files, so attachments are sent as links.
+
+If the bot cannot create or use a webhook in a channel, n/sync falls back to an embed or a direct message so the message still arrives.
+
+## Setup for self-hosting
+
+If you run your own copy, use the same database file for all services so they share link, pair, webhook, and code state.
+
+### Services and default ports
+
+- n-sync-discord — port 3001
+- n-sync-fluxer — port 3002
+- n-sync-mooted — port 3003
+
+### Environment variables
+
+#### Shared
+
+- `DB_PATH` — SQLite database path. Default: `/data/n-sync.db`
+- `ENABLED_PLATFORMS` — comma-separated list. Default: all three
+
+#### Discord
+
+- `DISCORD_BOT_TOKEN`
+- `DISCORD_PORT` — default 3001
+- `DISCORD_RELAY_URL` — default `http://discord:3001/relay`
+
+#### Fluxer
+
+- `FLUXER_BOT_TOKEN`
+- `FLUXER_PORT` — default 3002
+- `FLUXER_RELAY_URL` — default `http://fluxer:3002/relay`
+- `FLUXER_API_URL`
+- `FLUXER_GATEWAY_URL`
+- `FLUXER_INSTANCE_URL` — default `https://fluxer.app`
+- `FLUXER_MEDIA_URL` — default `https://fluxerusercontent.com`
+- `FLUXER_STATIC_CDN_URL` — default `https://fluxerstatic.com`
+
+#### Mooted
+
+- `MOOTED_BOT_TOKEN`
+- `MOOTED_PORT` — default 3003
+- `MOOTED_RELAY_URL` — default `http://mooted:3003/relay`
+- `MOOTED_API_URL` — default `https://mooted.app/api/v1`
+
+### Build and run
 
 From each service folder:
 
@@ -183,23 +147,17 @@ For tests:
 npm test
 ```
 
-## Project layout
+### Health checks
 
-```
-n-sync-discord/
-n-sync-fluxer/
-n-sync-mooted/
-shared:
-  src/core.ts       Relay payload, tags, dispatcher, receiver, server
-  src/commands.ts   link, unlink, status, pair, unpair
-  src/store.ts      SQLite store for servers, channels, pairs, webhooks, link codes
-  src/embed.ts      Relay embed builders per platform
-  src/webhook.ts    Per-channel webhook creation and delivery
-  src/permissions.ts Permission checks per platform
-```
+Each service exposes a health endpoint:
+
+- `http://localhost:3001/health`
+- `http://localhost:3002/health`
+- `http://localhost:3003/health`
+
+## Authorize on each platform
+
+n/sync works across platforms. Add the bot to each server or community you want to link.
 
 ## Notes
 
-- Use the same `DB_PATH` for all services so they share link, pair, and webhook state.
-- Time sync matters for link codes.
-- If a server is deleted or the bot is removed, n/sync removes its local state.
