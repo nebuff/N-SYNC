@@ -1,8 +1,8 @@
 {
   "name": "n-sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Small message bridge between Discord, Fluxer and Mooted.",
+  "description": "Public bots for Discord, Fluxer and Mooted with server linking and channel pairs.",
   "license": "MIT",
   "workspaces": [
     "n-sync-discord",

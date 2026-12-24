@@ -9,28 +9,41 @@ import {
   messageKey,
   parseEnabledPlatforms,
   parseRetryAfter,
+  planRelayTargets,
   RecentCache,
   RelayDispatcher,
   RelayReceiver,
   relayTargets,
-  resolveReplyTarget,
   stripRelayTag,
   truncateRelayedContent,
 } from "./core.js";
-import type { Platform, RelayAttachment, RelayPayload, RelayReply } from "./core.js";
+import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
+import { executeCommand, parsePrefixInput } from "./commands.js";
+import type { CommandChannel, CommandContext, CommandInput } from "./commands.js";
+import {
+  canManageFluxer,
+  canViewAndSendFluxer,
+  computeFluxerChannelPermissions,
+  computeFluxerGuildPermissions,
+} from "./permissions.js";
+import type { FluxerOverwriteLike, FluxerRoleLike } from "./permissions.js";
+import { Store } from "./store.js";
+import type { ChannelSyncInput } from "./store.js";
 
 const platform: Platform = "fluxer";
 const FLUXER_MAX_LENGTH = 4000;
+const PREFIX = "!";
 
 const enabledPlatforms = parseEnabledPlatforms();
 const enabled = enabledPlatforms.has(platform);
 const token = process.env.FLUXER_BOT_TOKEN?.trim() ?? "";
-const channelId = process.env.FLUXER_CHANNEL_ID?.trim() ?? "";
 const port = Number(process.env.FLUXER_PORT ?? 3002);
 
+const store = Store.open(process.env.DB_PATH?.trim() || "/data/n-sync.db");
+
 const seenIncoming = new RecentCache<true>();
-const originToLocal = new RecentCache<string>();
-const localToOrigin = new RecentCache<string>();
+const originToLocal = new RecentCache<string>(5000);
+const localToOrigin = new RecentCache<string>(5000);
 
 const dispatcher = new RelayDispatcher({
   targets: relayTargets({ platform, enabled: enabledPlatforms }),
@@ -87,9 +100,115 @@ async function fluxerFetch(url: string, init: RequestInit = {}, maxAttempts = 3)
   }
 }
 
+async function fluxerApi(path: string, init: RequestInit = {}): Promise<Response> {
+  if (!endpoints) throw new Error("fluxer endpoints are not resolved yet");
+  return fluxerFetch(`${endpoints.apiPublic}${path}`, init);
+}
+
+async function fluxerJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fluxerApi(path, init);
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`Fluxer API ${path} failed: HTTP ${response.status} ${text.slice(0, 200)}`);
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+interface FluxerChannel {
+  id?: string;
+  guild_id?: string;
+  name?: string;
+  type?: number;
+  permission_overwrites?: FluxerOverwriteLike[];
+}
+
+interface FluxerGuildState {
+  id: string;
+  name: string;
+  owner_id: string;
+  roles: FluxerRoleLike[];
+  channels: Map<string, FluxerChannel>;
+}
+
+const guilds = new Map<string, FluxerGuildState>();
+let botUserId = "";
+
+async function syncGuild(guildId: string): Promise<void> {
+  if (!endpoints) return;
+  const state = guilds.get(guildId);
+  const serverName = state?.name ?? store.getServer(platform, guildId)?.name ?? "";
+  let botRoleIds: string[] = [];
+  try {
+    const me = await fluxerJson<{ roles?: string[] }>(
+      `/v1/guilds/${encodeURIComponent(guildId)}/members/@me`,
+    );
+    botRoleIds = me.roles ?? [];
+  } catch (error) {
+    console.warn(
+      `[n-sync:fluxer] could not read bot member for ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let channels: FluxerChannel[] = [];
+  try {
+    channels = await fluxerJson<FluxerChannel[]>(`/v1/guilds/${encodeURIComponent(guildId)}/channels`);
+  } catch (error) {
+    console.warn(
+      `[n-sync:fluxer] could not list channels for ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    channels = state ? [...state.channels.values()] : [];
+  }
+
+  if (!state && channels.length === 0) return;
+  const roles = state?.roles ?? [];
+  const ownerId = state?.owner_id ?? "";
+  const synced: ChannelSyncInput[] = [];
+  for (const channel of channels) {
+    if (!channel.id) continue;
+    const type = Number(channel.type ?? 0);
+    if (type !== 0 && type !== 5) continue;
+    const bits = computeFluxerChannelPermissions({
+      guildId,
+      ownerId,
+      userId: botUserId,
+      roles,
+      memberRoleIds: botRoleIds,
+      overwrites: channel.permission_overwrites,
+      channelType: type,
+    });
+    const rights = canViewAndSendFluxer(bits);
+    synced.push({
+      channel_id: String(channel.id),
+      name: channel.name ?? "",
+      can_view: rights.canView,
+      can_send: rights.canSend,
+    });
+    state?.channels.set(String(channel.id), channel);
+  }
+  if (state) {
+    for (const channel of channels) {
+      if (channel.id && (Number(channel.type ?? 0) === 0 || Number(channel.type ?? 0) === 5)) {
+        state.channels.set(String(channel.id), channel);
+      }
+    }
+  }
+  store.syncChannels({ platform, guildId, guildName: serverName, channels: synced });
+}
+
 async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
   if (!enabled) throw new Error("fluxer service is disabled");
   if (!endpoints) throw new Error("fluxer endpoints are not resolved yet");
+
+  const targetChannelId = payload.target_channel_id;
+  const targetGuildId = payload.target_guild_id;
+  if (!targetChannelId || !targetGuildId) throw new Error("relay payload has no target channel");
+
+  const stored = store.getChannel(platform, targetGuildId, targetChannelId);
+  if (stored && (!stored.can_view || !stored.can_send)) {
+    console.warn(`[n-sync:fluxer] no view or send permission in channel ${targetChannelId}`);
+    return;
+  }
 
   const downloaded: { blob: Blob; name: string; contentType: string | null }[] = [];
   const extraLines: string[] = [];
@@ -106,9 +225,11 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     }
   }
 
-  const replyTarget = payload.reply_to
-    ? resolveReplyTarget(payload.reply_to, platform, originToLocal)
-    : undefined;
+  let replyTarget: string | undefined;
+  if (payload.reply_to) {
+    const originKey = messageKey(payload.reply_to.source, payload.reply_to.message_id);
+    replyTarget = originToLocal.get(`${targetChannelId}:${originKey}`);
+  }
 
   const content = truncateRelayedContent(
     formatRelayedContent(payload, extraLines),
@@ -123,7 +244,7 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     ...(replyTarget ? { message_reference: { message_id: replyTarget } } : {}),
   };
 
-  const url = `${endpoints.apiPublic}/v1/channels/${encodeURIComponent(channelId)}/messages`;
+  const url = `${endpoints.apiPublic}/v1/channels/${encodeURIComponent(targetChannelId)}/messages`;
   let response: Response;
   if (downloaded.length) {
     const form = new FormData();
@@ -157,13 +278,43 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
   if (!sent.id) throw new Error("Fluxer send returned no message id");
 
   const originKey = messageKey(payload.source, payload.source_message_id);
-  originToLocal.set(originKey, sent.id);
-  localToOrigin.set(sent.id, originKey);
+  originToLocal.set(`${targetChannelId}:${originKey}`, sent.id);
+  localToOrigin.set(`${targetChannelId}:${sent.id}`, originKey);
+}
+
+async function relayPayload(payload: RelayPayload): Promise<void> {
+  const paired = store.getRelayTargets(platform, payload.source_channel_id);
+  if (!paired.length) return;
+  const targets = planRelayTargets(payload, paired);
+  if (!targets.length) return;
+
+  const local: RelayDestination[] = [];
+  const remote: RelayDestination[] = [];
+  for (const target of targets) {
+    const destination = { platform: target.platform, guild_id: target.guild_id, channel_id: target.channel_id };
+    if (target.platform === platform) local.push(destination);
+    else if (enabledPlatforms.has(target.platform)) remote.push(destination);
+  }
+
+  const localSends = local.map(async (destination) => {
+    try {
+      await sendRelayedMessage({
+        ...payload,
+        target_guild_id: destination.guild_id,
+        target_channel_id: destination.channel_id,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[n-sync:fluxer] local relay failed: ${message}`);
+    }
+  });
+  await Promise.all([...localSends, dispatcher.dispatch(payload, remote)]);
 }
 
 interface FluxerMessage {
   id?: string;
   channel_id?: string;
+  guild_id?: string;
   type?: number;
   webhook_id?: string;
   content?: string;
@@ -174,22 +325,143 @@ interface FluxerMessage {
     bot?: boolean;
     system?: boolean;
   };
+  member?: { roles?: string[]; nick?: string | null };
   attachments?: { url?: string; filename?: string; content_type?: string }[];
   message_reference?: { message_id?: string };
 }
 
-interface GatewayPayload {
-  op?: number;
-  d?: unknown;
-  s?: number | null;
-  t?: string;
+async function replyToMessage(channelId: string, messageId: string, content: string): Promise<void> {
+  const response = await fluxerApi(`/v1/channels/${encodeURIComponent(channelId)}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      content: content.slice(0, FLUXER_MAX_LENGTH),
+      allowed_mentions: { parse: [] },
+      message_reference: { message_id: messageId },
+    }),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`Fluxer reply failed: HTTP ${response.status} ${text.slice(0, 200)}`);
+  }
+}
+
+async function ensureGuildState(guildId: string): Promise<FluxerGuildState | undefined> {
+  const existing = guilds.get(guildId);
+  if (existing) return existing;
+  try {
+    const guild = await fluxerJson<{
+      id?: string;
+      name?: string;
+      owner_id?: string;
+      roles?: FluxerRoleLike[];
+      channels?: FluxerChannel[];
+    }>(`/v1/guilds/${encodeURIComponent(guildId)}`);
+    const state: FluxerGuildState = {
+      id: guildId,
+      name: guild.name ?? "",
+      owner_id: guild.owner_id ?? "",
+      roles: guild.roles ?? [],
+      channels: new Map(),
+    };
+    for (const channel of guild.channels ?? []) {
+      if (channel.id) state.channels.set(String(channel.id), channel);
+    }
+    guilds.set(guildId, state);
+    return state;
+  } catch (error) {
+    console.warn(
+      `[n-sync:fluxer] could not load guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+async function handlePrefixCommand(
+  message: FluxerMessage,
+  guildId: string,
+  channelId: string,
+  messageId: string,
+  input: CommandInput,
+): Promise<void> {
+  const authorId = String(message.author?.id ?? "");
+  const state = await ensureGuildState(guildId);
+  const memberRoleIds = message.member?.roles ?? [];
+  const permissionBits = computeFluxerGuildPermissions({
+    guildId,
+    ownerId: state?.owner_id,
+    userId: authorId,
+    roles: state?.roles ?? [],
+    memberRoleIds,
+  });
+  const canManage = canManageFluxer(permissionBits);
+
+  const resolveLocalChannel = async (query?: string): Promise<CommandChannel | null> => {
+    let queryId = "";
+    let queryName = "";
+    if (query) {
+      const mention = query.match(/^<#(\d+)>$/);
+      if (mention) queryId = mention[1];
+      else if (/^\d+$/.test(query)) queryId = query;
+      else queryName = query.replace(/^#+/, "").trim().toLowerCase();
+    } else {
+      queryId = channelId;
+    }
+
+    const find = (): CommandChannel | null => {
+      const channels = store.getChannelsForGuild(platform, guildId);
+      for (const channel of channels) {
+        if (queryId && channel.channel_id === queryId) return { channelId: channel.channel_id, name: channel.name };
+        if (queryName && channel.name.toLowerCase() === queryName) {
+          return { channelId: channel.channel_id, name: channel.name };
+        }
+      }
+      return null;
+    };
+
+    let found = find();
+    if (!found) {
+      await syncGuild(guildId).catch(() => undefined);
+      found = find();
+    }
+    if (found) return found;
+    const stateChannel = state?.channels.get(queryId);
+    if (stateChannel?.id && stateChannel.name) {
+      return { channelId: String(stateChannel.id), name: stateChannel.name };
+    }
+    return null;
+  };
+
+  const ctx: CommandContext = {
+    platform,
+    guildId,
+    guildName: state?.name ?? store.getServer(platform, guildId)?.name ?? "",
+    channelId,
+    userId: authorId,
+    canManage,
+    refreshChannels: () => syncGuild(guildId),
+    resolveLocalChannel,
+  };
+
+  try {
+    const text = await executeCommand(store, ctx, input);
+    await replyToMessage(channelId, messageId, text);
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    console.error(`[n-sync:fluxer] command failed: ${text}`);
+    await replyToMessage(channelId, messageId, "Something went wrong. Try again.").catch(() => undefined);
+  }
 }
 
 function handleMessageCreate(data: unknown): void {
   try {
     const message = data as FluxerMessage;
     if (!message || typeof message !== "object") return;
-    if (String(message.channel_id ?? "") !== channelId) return;
+    if (!message.guild_id) return;
+    const guildId = String(message.guild_id);
+    const channelId = String(message.channel_id ?? "");
+    const id = String(message.id ?? "");
+    if (!channelId || !id) return;
 
     const author = message.author ?? {};
     if (author.bot || author.system) return;
@@ -200,9 +472,16 @@ function handleMessageCreate(data: unknown): void {
     if (type !== 0 && type !== 19) return;
 
     const rawContent = message.content ?? "";
+    // Loop protection: tagged messages were relayed by N-SYNC. Never relay them again.
     if (decodeRelayTag(rawContent)) return;
-    const content = stripRelayTag(rawContent).trim();
 
+    const command = parsePrefixInput(rawContent, PREFIX);
+    if (command) {
+      void handlePrefixCommand(message, guildId, channelId, id, command);
+      return;
+    }
+
+    const content = stripRelayTag(rawContent).trim();
     const attachments: RelayAttachment[] = (message.attachments ?? [])
       .filter((attachment) => typeof attachment?.url === "string" && attachment.url)
       .map((attachment) => ({
@@ -212,8 +491,6 @@ function handleMessageCreate(data: unknown): void {
       }));
     if (!content && !attachments.length) return;
 
-    const id = String(message.id ?? "");
-    if (!id) return;
     const key = messageKey(platform, id);
     if (seenIncoming.has(key)) return;
     seenIncoming.set(key, true);
@@ -221,7 +498,7 @@ function handleMessageCreate(data: unknown): void {
     let replyTo: RelayReply | null = null;
     const referencedId = message.message_reference?.message_id;
     if (referencedId) {
-      const originKey = localToOrigin.get(referencedId);
+      const originKey = localToOrigin.get(`${channelId}:${referencedId}`);
       if (originKey) {
         const separator = originKey.indexOf(":");
         replyTo = {
@@ -235,11 +512,12 @@ function handleMessageCreate(data: unknown): void {
 
     const payload: RelayPayload = {
       source: platform,
+      source_guild_id: guildId,
       source_message_id: id,
-      source_channel_id: String(message.channel_id),
+      source_channel_id: channelId,
       author: {
         id: String(author.id ?? "unknown"),
-        name: author.global_name || author.username || "unknown",
+        name: message.member?.nick || author.global_name || author.username || "unknown",
       },
       content,
       attachments,
@@ -247,10 +525,116 @@ function handleMessageCreate(data: unknown): void {
       created_at: new Date().toISOString(),
     };
 
-    void dispatcher.dispatch(payload);
+    void relayPayload(payload).catch((error) => {
+      console.error(`[n-sync:fluxer] relay failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[n-sync:fluxer] failed to handle message: ${message}`);
+  }
+}
+
+interface GatewayPayload {
+  op?: number;
+  d?: unknown;
+  s?: number | null;
+  t?: string;
+}
+
+interface FluxerGuildReady {
+  id?: string;
+  unavailable?: boolean;
+  visiting?: boolean;
+  properties?: { id?: string; name?: string; owner_id?: string };
+  roles?: FluxerRoleLike[];
+  channels?: FluxerChannel[];
+}
+
+const pendingSyncs = new Map<string, NodeJS.Timeout>();
+function scheduleGuildSync(guildId: string, delayMs = 1000): void {
+  if (pendingSyncs.has(guildId)) return;
+  const timer = setTimeout(() => {
+    pendingSyncs.delete(guildId);
+    void syncGuild(guildId).catch((error) => {
+      console.warn(`[n-sync:fluxer] channel sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, delayMs);
+  pendingSyncs.set(guildId, timer);
+}
+
+async function handleGuildCreate(data: unknown): Promise<void> {
+  const guild = data as FluxerGuildReady;
+  if (!guild?.id) return;
+  const guildId = String(guild.id);
+  if (guild.unavailable) return;
+  const previous = guilds.get(guildId);
+  const state: FluxerGuildState = {
+    id: guildId,
+    name: guild.properties?.name ?? previous?.name ?? "",
+    owner_id: guild.properties?.owner_id ?? previous?.owner_id ?? "",
+    roles: guild.roles ?? previous?.roles ?? [],
+    channels: new Map(),
+  };
+  for (const channel of guild.channels ?? []) {
+    if (channel.id) state.channels.set(String(channel.id), channel);
+  }
+  guilds.set(guildId, state);
+  await syncGuild(guildId).catch((error) => {
+    console.warn(`[n-sync:fluxer] channel sync failed for ${guildId}: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
+
+function handleDispatch(type: string | undefined, data: unknown): void {
+  switch (type) {
+    case "READY": {
+      const ready = data as { session_id?: string; user?: { id?: string; username?: string } };
+      if (ready?.user?.id) botUserId = String(ready.user.id);
+      console.log(`[n-sync:fluxer] logged in as ${ready?.user?.username ?? "unknown"}`);
+      break;
+    }
+    case "GUILD_CREATE":
+    case "GUILD_SYNC": {
+      void handleGuildCreate(data);
+      break;
+    }
+    case "GUILD_UPDATE": {
+      const guild = data as FluxerGuildReady;
+      const guildId = String(guild?.id ?? "");
+      if (!guildId) break;
+      const state = guilds.get(guildId);
+      if (state) {
+        if (guild.properties?.name) state.name = guild.properties.name;
+        if (guild.properties?.owner_id) state.owner_id = guild.properties.owner_id;
+      }
+      scheduleGuildSync(guildId);
+      break;
+    }
+    case "GUILD_DELETE": {
+      const guild = data as FluxerGuildReady;
+      if (!guild?.id || guild.unavailable) break;
+      const guildId = String(guild.id);
+      guilds.delete(guildId);
+      try {
+        store.removeServer(platform, guildId);
+      } catch {
+        // Ignore.
+      }
+      break;
+    }
+    case "CHANNEL_CREATE":
+    case "CHANNEL_UPDATE":
+    case "CHANNEL_DELETE": {
+      const channel = data as FluxerChannel;
+      const guildId = String(channel?.guild_id ?? (guilds.size === 1 ? [...guilds.keys()][0] : ""));
+      if (guildId) scheduleGuildSync(guildId);
+      break;
+    }
+    case "MESSAGE_CREATE": {
+      handleMessageCreate(data);
+      break;
+    }
+    default:
+      break;
   }
 }
 
@@ -428,12 +812,10 @@ class FluxerGateway {
       case 0: {
         if (typeof payload.s === "number") this.sequence = payload.s;
         if (payload.t === "READY") {
-          const ready = payload.d as { session_id?: string; user?: { username?: string } };
+          const ready = payload.d as { session_id?: string };
           this.sessionId = ready?.session_id ?? null;
-          console.log(`[n-sync:fluxer] logged in as ${ready?.user?.username ?? "unknown"}`);
-        } else if (payload.t === "MESSAGE_CREATE") {
-          handleMessageCreate(payload.d);
         }
+        handleDispatch(payload.t, payload.d);
         break;
       }
       default:
@@ -445,21 +827,39 @@ class FluxerGateway {
 const receiver = new RelayReceiver({
   platform,
   send: sendRelayedMessage,
+  verify: async (payload) => {
+    if (!payload.target_channel_id || !payload.target_guild_id) return false;
+    const paired = store.getRelayTargets(payload.source, payload.source_channel_id);
+    return paired.some(
+      (target) =>
+        target.platform === platform &&
+        target.guild_id === payload.target_guild_id &&
+        target.channel_id === payload.target_channel_id,
+    );
+  },
 });
 
 const server = createRelayServer({
   platform,
   receiver,
-  health: () => ({ enabled, channel_id: channelId || null }),
+  health: () => ({ enabled, guilds: guilds.size }),
 });
 
 async function main(): Promise<void> {
   await listen(server, port);
   console.log(`[n-sync:fluxer] health server on :${port} (enabled=${enabled})`);
 
+  const codeCleanup = setInterval(() => {
+    try {
+      store.cleanupExpiredCodesNow();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }, 60_000);
+  codeCleanup.unref();
+
   if (!enabled) return;
   if (!token) throw new Error("FLUXER_BOT_TOKEN is required when fluxer is enabled");
-  if (!channelId) throw new Error("FLUXER_CHANNEL_ID is required when fluxer is enabled");
 
   endpoints = await resolveEndpoints();
   console.log(`[n-sync:fluxer] API ${endpoints.apiPublic}, gateway ${endpoints.gateway}`);
@@ -467,12 +867,28 @@ async function main(): Promise<void> {
   const gateway = new FluxerGateway(endpoints.gateway);
   gateway.start();
 
+  const syncTimer = setInterval(() => {
+    for (const guildId of guilds.keys()) {
+      void syncGuild(guildId).catch((error) => {
+        console.warn(
+          `[n-sync:fluxer] channel sync failed for ${guildId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
+  }, 5 * 60_000);
+  syncTimer.unref();
+
   let shuttingDown = false;
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
     gateway.stop();
     server.close();
+    try {
+      store.close();
+    } catch {
+      // Ignore.
+    }
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

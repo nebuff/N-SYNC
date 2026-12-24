@@ -1,7 +1,6 @@
 import { parseRetryAfter } from "./core.js";
 
 export type MootedFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-
 export interface MootedClientOptions {
   token: string;
   baseUrl?: string;
@@ -25,6 +24,7 @@ export interface MootedAttachment {
 export interface MootedMessage {
   id: number | string;
   channelId?: number | string;
+  communityId?: number | string;
   content?: string;
   attachments?: MootedAttachment[];
   replyToId?: number | string | null;
@@ -61,6 +61,77 @@ export interface MootedEvent {
 export interface MootedEventsResponse {
   events: MootedEvent[];
   cursor: number;
+}
+
+export interface MootedOverwrite {
+  id: number | string;
+  type: "role" | "member" | number;
+  allow?: string[];
+  deny?: string[];
+}
+
+export interface MootedCommunity {
+  communityId?: number | string;
+  id?: number | string;
+  name?: string;
+  iconUrl?: string;
+  ownerId?: number | string;
+  everyoneRoleId?: number | string;
+  permissions?: string[];
+}
+
+export interface MootedChannel {
+  id: number | string;
+  communityId?: number | string;
+  name: string;
+  kind?: string;
+  private?: boolean;
+  permissionOverwrites?: MootedOverwrite[];
+}
+
+export interface MootedMember {
+  id?: number | string;
+  userId?: number | string;
+  username?: string;
+  displayName?: string | null;
+  bot?: number | boolean;
+  roleIds?: (number | string)[];
+  owner?: boolean;
+  permissions?: string[];
+}
+
+export interface MootedInteractionOption {
+  name: string;
+  description?: string;
+  type: string;
+  required?: boolean;
+  options?: MootedInteractionOption[];
+  choices?: { name: string; value: string | number }[];
+}
+
+export interface MootedCommandDefinition {
+  name: string;
+  description: string;
+  permission?: string;
+  contexts?: number[];
+  options?: MootedInteractionOption[];
+}
+
+export interface MootedInteraction {
+  id: string;
+  type?: string | number;
+  name?: string;
+  commandPath?: string[];
+  arguments?: string;
+  options?: Record<string, unknown>;
+  resolved?: { channels?: Record<string, unknown>; users?: Record<string, unknown> };
+  communityId?: number | string | null;
+  channelId?: number | string | null;
+  userId?: number | string;
+  dm?: boolean;
+  user?: MootedUser;
+  member?: MootedMember | null;
+  messageId?: number | string | null;
 }
 
 export class MootedApiError extends Error {
@@ -163,6 +234,58 @@ export class MootedClient {
     return this.request<MootedEventsResponse>(
       `/gateway/events?after=${encodeURIComponent(String(after))}`,
       signal ? { signal } : {},
+    );
+  }
+
+  async getCommunities(): Promise<MootedCommunity[]> {
+    const response = await this.request<{ communities?: MootedCommunity[] }>("/communities");
+    return response.communities ?? [];
+  }
+
+  getCommunity(communityId: number | string): Promise<MootedCommunity> {
+    return this.request<MootedCommunity>(`/communities/${encodeURIComponent(String(communityId))}`);
+  }
+
+  getBotMember(communityId: number | string): Promise<MootedMember> {
+    return this.request<MootedMember>(`/communities/${encodeURIComponent(String(communityId))}/members/@me`);
+  }
+
+  getMember(communityId: number | string, userId: number | string): Promise<MootedMember> {
+    return this.request<MootedMember>(
+      `/communities/${encodeURIComponent(String(communityId))}/members/${encodeURIComponent(String(userId))}`,
+    );
+  }
+
+  async getChannels(communityId: number | string): Promise<MootedChannel[]> {
+    const response = await this.request<{ channels?: MootedChannel[] }>(
+      `/communities/${encodeURIComponent(String(communityId))}/channels`,
+    );
+    return response.channels ?? [];
+  }
+
+  registerCommands(commands: MootedCommandDefinition[]): Promise<{ commands?: MootedCommandDefinition[] }> {
+    return this.request<{ commands?: MootedCommandDefinition[] }>("/applications/@me/commands", {
+      method: "PUT",
+      body: JSON.stringify({ commands }),
+    });
+  }
+
+  respondInteraction(
+    interactionId: string,
+    content: string,
+    options: { ephemeral?: boolean } = {},
+  ): Promise<MootedMessage> {
+    return this.request<MootedMessage>(
+      `/interactions/${encodeURIComponent(interactionId)}/response`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          type: "reply",
+          ephemeral: options.ephemeral ?? true,
+          content: content.slice(0, 4000),
+          allowed_mentions: { parse: [] },
+        }),
+      },
     );
   }
 
