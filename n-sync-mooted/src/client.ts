@@ -14,7 +14,19 @@ export interface MootedUser {
   id: number | string;
   username?: string;
   displayName?: string | null;
+  avatarUrl?: string;
   bot?: number | boolean;
+}
+
+export interface MootedEmbed {
+  title?: string;
+  description?: string;
+  color?: number;
+  timestamp?: string;
+  author?: { name: string; icon_url?: string };
+  image?: { url: string };
+  footer?: { text: string };
+  fields?: { name: string; value: string; inline?: boolean }[];
 }
 
 export interface MootedAttachment {
@@ -26,6 +38,7 @@ export interface MootedMessage {
   channelId?: number | string;
   communityId?: number | string;
   content?: string;
+  embeds?: MootedEmbed[];
   attachments?: MootedAttachment[];
   replyToId?: number | string | null;
   author?: MootedUser;
@@ -33,7 +46,8 @@ export interface MootedMessage {
 }
 
 export interface MootedSendMessage {
-  content: string;
+  content?: string;
+  embeds?: MootedEmbed[];
   replyToId?: number | string;
   allowedMentions?: Record<string, unknown>;
   idempotencyKey?: string;
@@ -290,7 +304,9 @@ export class MootedClient {
   }
 
   sendMessage(channelId: number | string, message: MootedSendMessage): Promise<MootedMessage> {
-    const body: Record<string, unknown> = { content: message.content };
+    const body: Record<string, unknown> = {};
+    if (message.content !== undefined) body.content = message.content;
+    if (message.embeds?.length) body.embeds = message.embeds;
     if (message.replyToId != null) body.replyToId = message.replyToId;
     if (message.allowedMentions) body.allowed_mentions = message.allowedMentions;
     const headers: Record<string, string> = {};
@@ -299,6 +315,12 @@ export class MootedClient {
     return this.request<MootedMessage>(
       `/channels/${encodeURIComponent(String(channelId))}/messages`,
       { method: "POST", headers, body: JSON.stringify(body) },
+    );
+  }
+
+  getMessage(channelId: number | string, messageId: number | string): Promise<MootedMessage> {
+    return this.request<MootedMessage>(
+      `/channels/${encodeURIComponent(String(channelId))}/messages/${encodeURIComponent(String(messageId))}`,
     );
   }
 

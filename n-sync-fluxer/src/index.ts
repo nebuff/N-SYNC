@@ -2,23 +2,27 @@ import WebSocket from "ws";
 import {
   createRelayServer,
   decodeRelayTag,
+  decodeRelayTagFromEmbeds,
   downloadAttachment,
   filenameFromUrl,
-  formatRelayedContent,
+  isHttpUrl,
+  isImageAttachment,
   listen,
   messageKey,
   parseEnabledPlatforms,
+  parseMessageKey,
   parseRetryAfter,
   planRelayTargets,
   RecentCache,
   RelayDispatcher,
   RelayReceiver,
   relayTargets,
+  sanitizeAttachmentName,
   stripRelayTag,
-  truncateRelayedContent,
 } from "./core.js";
 import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
 import { executeCommand, parsePrefixInput } from "./commands.js";
+import { buildFluxerRelayEmbed, fluxerAvatarUrl } from "./embed.js";
 import type { CommandChannel, CommandContext, CommandInput } from "./commands.js";
 import {
   canManageFluxer,
@@ -52,27 +56,41 @@ const dispatcher = new RelayDispatcher({
 interface FluxerEndpoints {
   apiPublic: string;
   gateway: string;
+  media: string;
+  staticCdn: string;
 }
+
+const DEFAULT_FLUXER_MEDIA = "https://fluxerusercontent.com";
+const DEFAULT_FLUXER_STATIC_CDN = "https://fluxerstatic.com";
 
 let endpoints: FluxerEndpoints | null = null;
 
 async function resolveEndpoints(): Promise<FluxerEndpoints> {
   const apiOverride = process.env.FLUXER_API_URL?.trim().replace(/\/+$/, "") || "";
   const gatewayOverride = process.env.FLUXER_GATEWAY_URL?.trim() || "";
+  const mediaOverride = process.env.FLUXER_MEDIA_URL?.trim().replace(/\/+$/, "") || "";
+  const staticCdnOverride = process.env.FLUXER_STATIC_CDN_URL?.trim().replace(/\/+$/, "") || "";
   if (apiOverride && gatewayOverride) {
-    return { apiPublic: apiOverride, gateway: gatewayOverride };
+    return {
+      apiPublic: apiOverride,
+      gateway: gatewayOverride,
+      media: mediaOverride || DEFAULT_FLUXER_MEDIA,
+      staticCdn: staticCdnOverride || DEFAULT_FLUXER_STATIC_CDN,
+    };
   }
 
   const origin = (process.env.FLUXER_INSTANCE_URL?.trim() || "https://fluxer.app").replace(/\/+$/, "");
   const response = await fetch(`${origin}/.well-known/fluxer`, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`Fluxer discovery failed: HTTP ${response.status}`);
   const document = (await response.json()) as {
-    endpoints?: { api_public?: string; gateway?: string };
+    endpoints?: { api_public?: string; gateway?: string; media?: string; static_cdn?: string };
   };
   const apiPublic = apiOverride || document.endpoints?.api_public?.replace(/\/+$/, "") || "";
   const gateway = gatewayOverride || document.endpoints?.gateway || "";
   if (!apiPublic || !gateway) throw new Error("Fluxer discovery document is missing endpoint URLs");
-  return { apiPublic, gateway };
+  const media = mediaOverride || document.endpoints?.media?.replace(/\/+$/, "") || DEFAULT_FLUXER_MEDIA;
+  const staticCdn = staticCdnOverride || document.endpoints?.static_cdn?.replace(/\/+$/, "") || DEFAULT_FLUXER_STATIC_CDN;
+  return { apiPublic, gateway, media, staticCdn };
 }
 
 async function fluxerFetch(url: string, init: RequestInit = {}, maxAttempts = 3): Promise<Response> {
@@ -212,12 +230,19 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
 
   const downloaded: { blob: Blob; name: string; contentType: string | null }[] = [];
   const extraLines: string[] = [];
+  let uploadedImageName: string | undefined;
+  let imageCandidateUsed = false;
   for (const attachment of payload.attachments) {
+    const isImage = isImageAttachment(attachment);
+    const isEmbeddedImage = isImage && !imageCandidateUsed;
+    if (isImage) imageCandidateUsed = true;
     try {
       const file = await downloadAttachment(attachment.url);
-      const name = attachment.filename || filenameFromUrl(attachment.url);
+      const originalName = attachment.filename || filenameFromUrl(attachment.url);
+      const name = isEmbeddedImage ? sanitizeAttachmentName(originalName, "image") : originalName;
       const contentType = attachment.content_type || file.contentType || "application/octet-stream";
       downloaded.push({ blob: new Blob([new Uint8Array(file.data)], { type: contentType }), name, contentType });
+      if (isEmbeddedImage) uploadedImageName = name;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[n-sync:fluxer] could not copy attachment, sending link instead: ${message}`);
@@ -231,15 +256,13 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     replyTarget = originToLocal.get(`${targetChannelId}:${originKey}`);
   }
 
-  const content = truncateRelayedContent(
-    formatRelayedContent(payload, extraLines),
-    FLUXER_MAX_LENGTH,
-    payload.source,
-    payload.source_message_id,
-  );
+  const embed = buildFluxerRelayEmbed(payload, {
+    ...(uploadedImageName ? { uploadedImageName } : {}),
+    ...(extraLines.length ? { extraLines } : {}),
+  });
 
   const body: Record<string, unknown> = {
-    content,
+    embeds: [embed],
     allowed_mentions: { parse: [] },
     ...(replyTarget ? { message_reference: { message_id: replyTarget } } : {}),
   };
@@ -311,6 +334,13 @@ async function relayPayload(payload: RelayPayload): Promise<void> {
   await Promise.all([...localSends, dispatcher.dispatch(payload, remote)]);
 }
 
+interface FluxerEmbedLike {
+  description?: string | null;
+  author?: { name?: string | null; icon_url?: string | null } | null;
+  footer?: { text?: string | null } | null;
+  fields?: { value?: string | null }[] | null;
+}
+
 interface FluxerMessage {
   id?: string;
   channel_id?: string;
@@ -322,12 +352,63 @@ interface FluxerMessage {
     id?: string;
     username?: string;
     global_name?: string | null;
+    avatar?: string | null;
     bot?: boolean;
     system?: boolean;
   };
   member?: { roles?: string[]; nick?: string | null };
+  embeds?: FluxerEmbedLike[];
   attachments?: { url?: string; filename?: string; content_type?: string }[];
   message_reference?: { message_id?: string };
+}
+
+function fluxerAuthorName(message: FluxerMessage): string {
+  const author = message.author ?? {};
+  return message.member?.nick || author.global_name || author.username || "unknown";
+}
+
+function fluxerAuthorAvatar(message: FluxerMessage): string {
+  const author = message.author ?? {};
+  return fluxerAvatarUrl(String(author.id ?? "unknown"), author.avatar ?? null, endpoints ?? {});
+}
+
+interface ReplyQuote {
+  author_name?: string;
+  author_avatar_url?: string;
+  content?: string;
+}
+
+function quoteFromFluxerMessage(target: FluxerMessage): ReplyQuote {
+  const embedded = (target.embeds ?? []).find((embed) => embed?.author?.name);
+  if (embedded?.author?.name) {
+    const text = stripRelayTag(embedded.description ?? "").trim();
+    const icon = embedded.author.icon_url ?? "";
+    return {
+      author_name: embedded.author.name,
+      ...(isHttpUrl(icon) ? { author_avatar_url: icon } : {}),
+      ...(text ? { content: text } : {}),
+    };
+  }
+  const text = stripRelayTag(target.content ?? "").trim();
+  const avatar = fluxerAuthorAvatar(target);
+  return {
+    author_name: fluxerAuthorName(target),
+    ...(isHttpUrl(avatar) ? { author_avatar_url: avatar } : {}),
+    ...(text ? { content: text } : {}),
+  };
+}
+
+async function fetchFluxerReplyQuote(channelId: string, messageId: string): Promise<ReplyQuote | null> {
+  try {
+    const target = await fluxerJson<FluxerMessage>(
+      `/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+    );
+    return quoteFromFluxerMessage(target);
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    console.warn(`[n-sync:fluxer] could not read the replied-to message: ${text}`);
+    return null;
+  }
 }
 
 async function replyToMessage(channelId: string, messageId: string, content: string): Promise<void> {
@@ -453,7 +534,7 @@ async function handlePrefixCommand(
   }
 }
 
-function handleMessageCreate(data: unknown): void {
+async function handleMessageCreate(data: unknown): Promise<void> {
   try {
     const message = data as FluxerMessage;
     if (!message || typeof message !== "object") return;
@@ -472,8 +553,8 @@ function handleMessageCreate(data: unknown): void {
     if (type !== 0 && type !== 19) return;
 
     const rawContent = message.content ?? "";
-    // Loop protection: tagged messages were relayed by N-SYNC. Never relay them again.
-    if (decodeRelayTag(rawContent)) return;
+    // Loop protection: tagged messages and tagged embeds were relayed by N-SYNC. Never relay them again.
+    if (decodeRelayTag(rawContent) || decodeRelayTagFromEmbeds(message.embeds)) return;
 
     const command = parsePrefixInput(rawContent, PREFIX);
     if (command) {
@@ -499,17 +580,15 @@ function handleMessageCreate(data: unknown): void {
     const referencedId = message.message_reference?.message_id;
     if (referencedId) {
       const originKey = localToOrigin.get(`${channelId}:${referencedId}`);
-      if (originKey) {
-        const separator = originKey.indexOf(":");
-        replyTo = {
-          source: originKey.slice(0, separator) as Platform,
-          message_id: originKey.slice(separator + 1),
-        };
-      } else {
-        replyTo = { source: platform, message_id: referencedId };
-      }
+      const base = (originKey ? parseMessageKey(originKey) : null) ?? {
+        source: platform,
+        message_id: String(referencedId),
+      };
+      const quote = await fetchFluxerReplyQuote(channelId, String(referencedId));
+      replyTo = { ...base, ...(quote ?? {}) };
     }
 
+    const avatarUrl = fluxerAuthorAvatar(message);
     const payload: RelayPayload = {
       source: platform,
       source_guild_id: guildId,
@@ -517,7 +596,8 @@ function handleMessageCreate(data: unknown): void {
       source_channel_id: channelId,
       author: {
         id: String(author.id ?? "unknown"),
-        name: message.member?.nick || author.global_name || author.username || "unknown",
+        name: fluxerAuthorName(message),
+        ...(isHttpUrl(avatarUrl) ? { avatar_url: avatarUrl } : {}),
       },
       content,
       attachments,
@@ -630,7 +710,7 @@ function handleDispatch(type: string | undefined, data: unknown): void {
       break;
     }
     case "MESSAGE_CREATE": {
-      handleMessageCreate(data);
+      void handleMessageCreate(data);
       break;
     }
     default:

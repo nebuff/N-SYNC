@@ -30,6 +30,16 @@ export interface RelayAttachment {
 export interface RelayReply {
   source: Platform;
   message_id: string;
+  // One level of quote from the origin platform: the replied-to author and text.
+  author_name?: string;
+  author_avatar_url?: string;
+  content?: string;
+}
+
+export interface RelayAuthor {
+  id: string;
+  name: string;
+  avatar_url?: string;
 }
 
 export interface RelayPayload {
@@ -37,7 +47,7 @@ export interface RelayPayload {
   source_guild_id: string;
   source_message_id: string;
   source_channel_id: string;
-  author: { id: string; name: string };
+  author: RelayAuthor;
   content: string;
   attachments: RelayAttachment[];
   reply_to: RelayReply | null;
@@ -65,6 +75,27 @@ function toId(value: unknown): string {
   return "";
 }
 
+export function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function parseMessageKey(key: string): { source: Platform; message_id: string } | null {
+  const separator = key.indexOf(":");
+  if (separator <= 0) return null;
+  const source = key.slice(0, separator);
+  const messageId = key.slice(separator + 1);
+  if (!isPlatform(source) || !messageId) return null;
+  return { source, message_id: messageId };
+}
+
 export function parseRelayPayload(input: unknown): RelayPayload | null {
   if (!input || typeof input !== "object") return null;
   const raw = input as Record<string, unknown>;
@@ -80,6 +111,7 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
   const author = authorRaw as Record<string, unknown>;
   const authorName = typeof author.name === "string" ? author.name.trim() : "";
   if (!authorName) return null;
+  const authorAvatarUrl = isHttpUrl(author.avatar_url) ? author.avatar_url.trim() : "";
 
   if (raw.content != null && typeof raw.content !== "string") return null;
   const content = typeof raw.content === "string" ? raw.content : "";
@@ -106,7 +138,16 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
     if (!isPlatform(reply.source)) return null;
     const messageId = toId(reply.message_id);
     if (!messageId) return null;
-    replyTo = { source: reply.source, message_id: messageId };
+    const replyAuthorName = typeof reply.author_name === "string" ? reply.author_name.trim() : "";
+    const replyAuthorAvatar = isHttpUrl(reply.author_avatar_url) ? reply.author_avatar_url.trim() : "";
+    const replyContent = typeof reply.content === "string" ? reply.content : "";
+    replyTo = {
+      source: reply.source,
+      message_id: messageId,
+      ...(replyAuthorName ? { author_name: replyAuthorName } : {}),
+      ...(replyAuthorAvatar ? { author_avatar_url: replyAuthorAvatar } : {}),
+      ...(replyContent ? { content: replyContent } : {}),
+    };
   }
 
   const createdAt =
@@ -120,7 +161,11 @@ export function parseRelayPayload(input: unknown): RelayPayload | null {
     source_guild_id: sourceGuildId,
     source_message_id: sourceMessageId,
     source_channel_id: sourceChannelId,
-    author: { id: toId(author.id) || "unknown", name: authorName },
+    author: {
+      id: toId(author.id) || "unknown",
+      name: authorName,
+      ...(authorAvatarUrl ? { avatar_url: authorAvatarUrl } : {}),
+    },
     content,
     attachments: attachments.slice(0, 10),
     reply_to: replyTo,
@@ -181,6 +226,215 @@ export function decodeRelayTag(text: string): { source: Platform; message_id: st
 export function stripRelayTag(text: string): string {
   if (typeof text !== "string") return "";
   return text.replace(new RegExp(`${TAG_MARK}[${BIT_ZERO}${BIT_ONE}]*${TAG_MARK}`, "g"), "").trimEnd();
+}
+
+export interface EmbedLike {
+  description?: unknown;
+  author?: { name?: unknown } | null;
+  footer?: { text?: unknown } | null;
+  fields?: { value?: unknown }[] | null;
+}
+
+// Relayed embeds carry the origin tag in the description. Check embeds too so a tagged
+// embed is never relayed again, even if the platform sends the tag outside message content.
+export function decodeRelayTagFromEmbeds(embeds: unknown): { source: Platform; message_id: string } | null {
+  if (!Array.isArray(embeds)) return null;
+  for (const raw of embeds) {
+    if (!raw || typeof raw !== "object") continue;
+    const embed = raw as EmbedLike;
+    const candidates: unknown[] = [embed.description, embed.author?.name, embed.footer?.text];
+    if (Array.isArray(embed.fields)) {
+      for (const field of embed.fields) candidates.push(field?.value);
+    }
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const tag = decodeRelayTag(candidate);
+      if (tag) return tag;
+    }
+  }
+  return null;
+}
+
+export function truncateText(text: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  if (text.length <= maxLength) return text;
+  if (maxLength === 1) return "…";
+  let result = "";
+  for (const char of Array.from(text)) {
+    if (result.length + char.length + 1 > maxLength) break;
+    result += char;
+  }
+  return `${result}…`;
+}
+
+export const PLATFORM_COLORS: Record<Platform, number> = {
+  discord: 0x5865f2,
+  fluxer: 0x4641d9,
+  mooted: 0x2ec4b6,
+};
+
+export const EMBED_LIMITS = {
+  authorName: 256,
+  description: 4096,
+  fieldName: 256,
+  fieldValue: 1024,
+  footerText: 2048,
+  total: 6000,
+} as const;
+
+export interface RelayEmbedField {
+  name: string;
+  value: string;
+  inline?: boolean;
+}
+
+export interface RelayEmbedAuthor {
+  name: string;
+  icon_url?: string;
+}
+
+export interface RelayEmbed {
+  color: number;
+  author: RelayEmbedAuthor;
+  description: string;
+  fields?: RelayEmbedField[];
+  image?: { url: string };
+  footer: { text: string };
+  timestamp: string;
+}
+
+export interface RelayEmbedOptions {
+  // Image to show in the embed. undefined uses the first image attachment; null shows no image.
+  imageUrl?: string | null;
+  // Extra lines (for example links for attachments that could not be copied) for the description end.
+  extraLines?: string[];
+  // Set false to leave out links for the attachments in the description.
+  includeAttachmentLinks?: boolean;
+}
+
+const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"]);
+
+export function isImageAttachment(attachment: RelayAttachment): boolean {
+  if (attachment.content_type) return attachment.content_type.toLowerCase().startsWith("image/");
+  const name = (attachment.filename || attachment.url || "").split("?")[0];
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMAGE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
+// Keep attachment file names safe for attachment:// embed URLs on Discord and Fluxer.
+export function sanitizeAttachmentName(name: string, fallback = "file"): string {
+  const trimmed = (name ?? "").trim();
+  if (!trimmed) return fallback;
+  const sanitized = trimmed
+    .replace(/[^\p{L}\p{N}\p{M}_.-]+/gu, "_")
+    .replace(/^_+|_+$/g, "");
+  return sanitized || fallback;
+}
+
+function isEmbedImageUrl(value: unknown): value is string {
+  if (isHttpUrl(value)) return true;
+  return typeof value === "string" && /^attachment:\/\/[\p{L}\p{N}\p{M}_.-]+$/u.test(value);
+}
+
+function quoteBlock(text: string, maxLength: number): string {
+  const body = stripRelayTag((text ?? "").trim()).trim() || "(no text)";
+  let out = "";
+  for (const line of body.split(/\r?\n/)) {
+    const piece = `> ${line}`;
+    const addition = out ? `\n${piece}` : piece;
+    if (out.length + addition.length <= maxLength) {
+      out += addition;
+      continue;
+    }
+    const room = maxLength - out.length - (out ? 1 : 0) - 2;
+    if (out) {
+      if (room > 1) out += `\n> ${truncateText(line, room)}`;
+    } else {
+      out = `> ${truncateText(line, Math.max(1, maxLength - 2))}`;
+    }
+    break;
+  }
+  return out.length <= maxLength ? out : out.slice(0, maxLength);
+}
+
+// Build the platform-neutral relay embed: author (with avatar), origin marker, message text,
+// a one-level reply quote field, attachment image and file links, and the loop tag.
+export function buildRelayEmbed(payload: RelayPayload, options: RelayEmbedOptions = {}): RelayEmbed {
+  const authorName = truncateText(payload.author.name.trim() || "unknown", EMBED_LIMITS.authorName) || "unknown";
+  const iconUrl = isHttpUrl(payload.author.avatar_url) ? payload.author.avatar_url.trim() : undefined;
+
+  const attachments = payload.attachments ?? [];
+  const firstImageIndex = attachments.findIndex(isImageAttachment);
+  let imageUrl: string | undefined;
+  if (options.imageUrl === null) {
+    imageUrl = undefined;
+  } else if (isEmbedImageUrl(options.imageUrl)) {
+    imageUrl = options.imageUrl.trim();
+  } else if (firstImageIndex >= 0 && isHttpUrl(attachments[firstImageIndex].url)) {
+    imageUrl = attachments[firstImageIndex].url.trim();
+  }
+  const embeddedIndex = imageUrl ? firstImageIndex : -1;
+
+  const linkLines: string[] = [];
+  if (options.includeAttachmentLinks !== false) {
+    attachments.forEach((attachment, index) => {
+      if (index === embeddedIndex) return;
+      if (!isHttpUrl(attachment.url)) return;
+      const name = (attachment.filename || filenameFromUrl(attachment.url, "attachment")).replace(/[\[\]()]/g, "");
+      linkLines.push(`[${truncateText(name || "attachment", 80)}](${attachment.url.trim()})`);
+    });
+  }
+  const extras = (options.extraLines ?? []).map((line) => line.trim()).filter(Boolean);
+  const suffix = [...new Set([...linkLines, ...extras])].join("\n");
+
+  const tag = encodeRelayTag(payload.source, payload.source_message_id);
+  const budget = Math.max(0, EMBED_LIMITS.description - tag.length);
+  const body = stripRelayTag(payload.content ?? "").trim();
+  let descriptionBody = body;
+  let suffixText = suffix;
+  if (suffixText.length > budget) suffixText = truncateText(suffixText, budget);
+  const separatorLength = descriptionBody && suffixText ? 1 : 0;
+  if (descriptionBody.length + suffixText.length + separatorLength > budget) {
+    const roomForBody = budget - suffixText.length - (suffixText ? 1 : 0);
+    if (!body || roomForBody >= 80) {
+      descriptionBody = truncateText(descriptionBody, Math.max(0, roomForBody));
+    } else {
+      // The message text matters more than the link list. Keep the text and cut the links.
+      descriptionBody = truncateText(descriptionBody, Math.max(0, budget - 1));
+      const roomForSuffix = budget - descriptionBody.length - (suffixText ? 1 : 0);
+      suffixText = roomForSuffix > 0 ? truncateText(suffixText, roomForSuffix) : "";
+    }
+  }
+  let description = [descriptionBody, suffixText].filter(Boolean).join("\n");
+  if (description.length > budget) description = truncateText(description, budget);
+  description = `${description}${tag}`;
+
+  const fields: RelayEmbedField[] = [];
+  const reply = payload.reply_to;
+  if (reply && (reply.author_name || reply.content !== undefined)) {
+    const replyAuthor = (reply.author_name ?? "").trim() || "a message";
+    const fieldName = truncateText(`↪ Replying to ${replyAuthor}`, EMBED_LIMITS.fieldName);
+    fields.push({
+      name: fieldName || "Reply",
+      value: quoteBlock(reply.content ?? "", EMBED_LIMITS.fieldValue),
+      inline: false,
+    });
+  }
+
+  const createdAt = Date.parse(payload.created_at);
+  const timestamp = Number.isNaN(createdAt) ? new Date().toISOString() : payload.created_at;
+  const footerText = truncateText(`via ${PLATFORM_LABELS[payload.source] ?? payload.source}`, EMBED_LIMITS.footerText);
+
+  return {
+    color: PLATFORM_COLORS[payload.source] ?? 0x5865f2,
+    author: { name: authorName, ...(iconUrl ? { icon_url: iconUrl } : {}) },
+    description,
+    ...(fields.length ? { fields } : {}),
+    ...(imageUrl ? { image: { url: imageUrl } } : {}),
+    footer: { text: footerText },
+    timestamp,
+  };
 }
 
 export function formatRelayedContent(payload: RelayPayload, extraLines: string[] = []): string {

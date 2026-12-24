@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import {
   createRelayServer,
   decodeRelayTag,
+  decodeRelayTagFromEmbeds,
   encodeRelayTag,
   formatRelayedContent,
   listen,
@@ -14,6 +15,7 @@ import {
   RelayReceiver,
   stripRelayTag,
   truncateRelayedContent,
+  truncateText,
 } from "../src/core.js";
 import type { RelayPayload } from "../src/core.js";
 
@@ -69,6 +71,75 @@ test("parseRelayPayload validates required fields and target fields", () => {
   const { source_guild_id: _missing, ...withoutGuild } = makePayload();
   assert.equal(parseRelayPayload(withoutGuild), null);
   assert.equal(parseRelayPayload({ ...makePayload(), source: "nope" }), null);
+});
+
+test("parseRelayPayload keeps the author avatar and one-level reply quote", () => {
+  const parsed = parseRelayPayload({
+    ...makePayload(),
+    author: { id: "u1", name: "Sam", avatar_url: "https://cdn.example.com/a.png" },
+    reply_to: {
+      source: "fluxer",
+      message_id: "f7",
+      author_name: "Alice",
+      author_avatar_url: "https://cdn.example.com/b.png",
+      content: "quoted text",
+    },
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.author.avatar_url, "https://cdn.example.com/a.png");
+  assert.deepEqual(parsed.reply_to, {
+    source: "fluxer",
+    message_id: "f7",
+    author_name: "Alice",
+    author_avatar_url: "https://cdn.example.com/b.png",
+    content: "quoted text",
+  });
+
+  const unsafe = parseRelayPayload({
+    ...makePayload(),
+    author: { id: "u1", name: "Sam", avatar_url: "javascript:alert(1)" },
+    reply_to: {
+      source: "fluxer",
+      message_id: "f8",
+      author_name: "Alice",
+      author_avatar_url: "not a url",
+    },
+  });
+  assert.ok(unsafe);
+  assert.equal("avatar_url" in unsafe.author, false);
+  assert.equal(unsafe.reply_to?.author_name, "Alice");
+  assert.equal("author_avatar_url" in (unsafe.reply_to ?? {}), false);
+});
+
+test("decodeRelayTagFromEmbeds finds tags in embed descriptions and fields", () => {
+  const tag = encodeRelayTag("discord", "77");
+  assert.deepEqual(decodeRelayTagFromEmbeds([{ description: `hello ${tag}` }]), {
+    source: "discord",
+    message_id: "77",
+  });
+  assert.deepEqual(
+    decodeRelayTagFromEmbeds([{ description: "plain", fields: [{ value: `quote ${tag}` }] }]),
+    { source: "discord", message_id: "77" },
+  );
+  assert.equal(decodeRelayTagFromEmbeds([{ description: "plain text" }]), null);
+  assert.deepEqual(decodeRelayTagFromEmbeds([{ description: "text", author: { name: tag } }]), {
+    source: "discord",
+    message_id: "77",
+  });
+  assert.deepEqual(decodeRelayTagFromEmbeds([{ footer: { text: `footer ${tag}` } }]), {
+    source: "discord",
+    message_id: "77",
+  });
+});
+
+test("truncateText keeps the UTF-16 length and does not split emoji", () => {
+  assert.equal(truncateText("hello", 10), "hello");
+  assert.equal(truncateText("hello", 4), "hel…");
+  const emoji = "🙂".repeat(10);
+  const cut = truncateText(emoji, 7);
+  assert.ok(cut.length <= 7);
+  assert.ok(cut.endsWith("…"));
+  assert.equal(truncateText("abc", 0), "");
 });
 
 test("planRelayTargets skips the origin server and channel and removes duplicates", () => {
