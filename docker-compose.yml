@@ -5,7 +5,11 @@ services:
       dockerfile: n-sync-discord/Dockerfile
     container_name: n-sync-discord
     env_file: .env
+    environment:
+      DB_PATH: /data/n-sync.db
     restart: unless-stopped
+    volumes:
+      - n-sync-data:/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
       interval: 30s
@@ -19,7 +23,13 @@ services:
       dockerfile: n-sync-fluxer/Dockerfile
     container_name: n-sync-fluxer
     env_file: .env
+    environment:
+      DB_PATH: /data/n-sync.db
     restart: unless-stopped
+    volumes:
+      - n-sync-data:/data
+    depends_on:
+      - discord
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health"]
       interval: 30s
@@ -33,10 +43,19 @@ services:
       dockerfile: n-sync-mooted/Dockerfile
     container_name: n-sync-mooted
     env_file: .env
+    environment:
+      DB_PATH: /data/n-sync.db
     restart: unless-stopped
+    volumes:
+      - n-sync-data:/data
+    depends_on:
+      - discord
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  n-sync-data:
