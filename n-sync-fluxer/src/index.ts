@@ -7,6 +7,7 @@ import {
   filenameFromUrl,
   isHttpUrl,
   isImageAttachment,
+  isRelayLoopMessage,
   listen,
   messageKey,
   parseEnabledPlatforms,
@@ -36,7 +37,6 @@ import { FluxerWebhookClient } from "./webhook.js";
 import type { CommandChannel, CommandContext, CommandInput } from "./commands.js";
 import {
   canManageFluxer,
-  canManageWebhooksFluxer,
   canViewAndSendFluxer,
   computeFluxerChannelPermissions,
   computeFluxerGuildPermissions,
@@ -161,8 +161,6 @@ interface FluxerGuildState {
 }
 
 const guilds = new Map<string, FluxerGuildState>();
-// channelId -> can the bot manage webhooks in this channel (from the last channel sync)
-const webhookAllowed = new Map<string, boolean>();
 let webhookClient: FluxerWebhookClient | null = null;
 let botUserId = "";
 
@@ -210,7 +208,6 @@ async function syncGuild(guildId: string): Promise<void> {
       channelType: type,
     });
     const rights = canViewAndSendFluxer(bits);
-    webhookAllowed.set(String(channel.id), canManageWebhooksFluxer(bits));
     synced.push({
       channel_id: String(channel.id),
       name: channel.name ?? "",
@@ -364,17 +361,16 @@ async function sendRelayedMessage(payload: RelayPayload): Promise<void> {
     return;
   }
 
+  // Always try the webhook first. A 403 from Fluxer sends one notice and falls back to embeds.
+  // This avoids a stale local permission cache blocking webhooks after the permission is added.
   let sentId: string | undefined;
-  if (webhookClient && webhookAllowed.get(targetChannelId) !== false) {
+  if (webhookClient) {
     try {
       sentId = await sendRelayedWebhook(payload, targetGuildId, targetChannelId);
     } catch (error) {
       if (!(error instanceof WebhookFallbackError)) throw error;
       console.warn(`[n-sync:fluxer] webhook relay failed, falling back to embed: ${error.message}`);
     }
-  } else if (webhookClient) {
-    // Tell the channel once, then use the embed fallback so messages still arrive.
-    await webhookClient.notifyMissingPermission(targetChannelId);
   }
 
   if (!sentId) sentId = await sendRelayedEmbed(payload);
@@ -623,8 +619,15 @@ async function handleMessageCreate(data: unknown): Promise<void> {
     if (!channelId || !id) return;
 
     const author = message.author ?? {};
-    if (author.bot || author.system) return;
-    if (message.webhook_id) return;
+    // Loop protection: skip webhook messages (N-SYNC's own relayed messages), bots and system messages.
+    if (
+      isRelayLoopMessage({
+        webhookId: message.webhook_id,
+        authorBot: author.bot,
+        system: author.system,
+      })
+    )
+      return;
 
     const type = Number(message.type ?? 0);
     // 0 = DEFAULT, 19 = REPLY. Ignore system and other special messages.

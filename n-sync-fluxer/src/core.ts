@@ -255,6 +255,23 @@ export function decodeRelayTagFromEmbeds(embeds: unknown): { source: Platform; m
   return null;
 }
 
+export interface IncomingMessageFlags {
+  webhookId?: unknown;
+  webhook_id?: unknown;
+  authorBot?: unknown;
+  system?: unknown;
+}
+
+// Loop protection: any message sent by a webhook (including N-SYNC's own relayed messages),
+// a bot or the platform system is never relayed again. No visible marker is needed.
+export function isRelayLoopMessage(input: IncomingMessageFlags): boolean {
+  const webhook = input.webhookId ?? input.webhook_id;
+  if (webhook != null && webhook !== "" && webhook !== 0 && webhook !== "0" && webhook !== false) return true;
+  const bot = input.authorBot;
+  if (bot === true || bot === 1 || bot === "1") return true;
+  return input.system === true || input.system === 1 || input.system === "1";
+}
+
 export function truncateText(text: string, maxLength: number): string {
   if (maxLength <= 0) return "";
   if (text.length <= maxLength) return text;
@@ -299,7 +316,7 @@ export interface RelayEmbed {
   description: string;
   fields?: RelayEmbedField[];
   image?: { url: string };
-  footer: { text: string };
+  footer?: { text: string };
   timestamp: string;
 }
 
@@ -358,8 +375,8 @@ function quoteBlock(text: string, maxLength: number): string {
   return out.length <= maxLength ? out : out.slice(0, maxLength);
 }
 
-// Build the platform-neutral relay embed: author (with avatar), origin marker, message text,
-// a one-level reply quote field, attachment image and file links, and the loop tag.
+// Build the platform-neutral relay embed: author (with avatar), message text, a one-level reply
+// quote field, attachment image and file links, and the hidden loop tag. No visible platform marker.
 export function buildRelayEmbed(payload: RelayPayload, options: RelayEmbedOptions = {}): RelayEmbed {
   const authorName = truncateText(payload.author.name.trim() || "unknown", EMBED_LIMITS.authorName) || "unknown";
   const iconUrl = isHttpUrl(payload.author.avatar_url) ? payload.author.avatar_url.trim() : undefined;
@@ -424,7 +441,6 @@ export function buildRelayEmbed(payload: RelayPayload, options: RelayEmbedOption
 
   const createdAt = Date.parse(payload.created_at);
   const timestamp = Number.isNaN(createdAt) ? new Date().toISOString() : payload.created_at;
-  const footerText = truncateText(`via ${PLATFORM_LABELS[payload.source] ?? payload.source}`, EMBED_LIMITS.footerText);
 
   return {
     color: PLATFORM_COLORS[payload.source] ?? 0x5865f2,
@@ -432,7 +448,6 @@ export function buildRelayEmbed(payload: RelayPayload, options: RelayEmbedOption
     description,
     ...(fields.length ? { fields } : {}),
     ...(imageUrl ? { image: { url: imageUrl } } : {}),
-    footer: { text: footerText },
     timestamp,
   };
 }
@@ -507,7 +522,6 @@ export function splitMessageText(text: string, maxLength: number): string[] {
 export interface RelayWebhookOptions {
   maxLength: number;
   extraLines?: string[];
-  marker?: boolean;
 }
 
 export interface RelayWebhookPart {
@@ -515,13 +529,12 @@ export interface RelayWebhookPart {
 }
 
 // Build the message content parts for a relayed webhook message. The first part starts with the
-// one-level reply quote box. Every part ends with the hidden origin tag for loop protection and
-// the last part ends with a short origin marker.
+// one-level reply quote box. Every part ends with the hidden origin tag for loop protection.
+// There is no visible platform marker.
 export function buildRelayWebhookParts(payload: RelayPayload, options: RelayWebhookOptions): RelayWebhookPart[] {
   const maxLength = Math.max(200, Math.floor(options.maxLength));
   const tag = encodeRelayTag(payload.source, payload.source_message_id);
   const budget = Math.max(20, maxLength - tag.length);
-  const marker = options.marker === false ? "" : `-# via ${PLATFORM_LABELS[payload.source] ?? payload.source}`;
   const body = stripRelayDecorations(payload.content ?? "");
   const extras = (options.extraLines ?? []).map((line) => line.trim()).filter(Boolean);
   const main = [body, ...extras].filter(Boolean).join("\n");
@@ -541,14 +554,6 @@ export function buildRelayWebhookParts(payload: RelayPayload, options: RelayWebh
     parts.push(...splitMessageText(main, budget));
   }
   if (!parts.length) parts.push("");
-
-  if (marker) {
-    const lastIndex = parts.length - 1;
-    const last = parts[lastIndex];
-    if (!last) parts[lastIndex] = marker;
-    else if (last.length + 1 + marker.length <= budget) parts[lastIndex] = `${last}\n${marker}`;
-    else parts.push(marker);
-  }
   return parts.map((part) => ({ content: `${part}${tag}` }));
 }
 

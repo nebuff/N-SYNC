@@ -41,6 +41,7 @@ export interface MootedMessage {
   embeds?: MootedEmbed[];
   attachments?: MootedAttachment[];
   replyToId?: number | string | null;
+  webhookId?: number | string | null;
   author?: MootedUser;
   createdAt?: string;
 }

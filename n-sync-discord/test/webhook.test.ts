@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { PermissionsBitField } from "discord.js";
 import {
   decodeRelayTag,
+  isRelayLoopMessage,
   stripRelayDecorations,
   WebhookFallbackError,
   buildRelayWebhookParts,
@@ -182,7 +183,8 @@ test("Discord webhook sends a quote block, files and split text with the loop ta
     joined += `${request.content}\n`;
   }
   for (const word of longBody.split(" ")) assert.ok(joined.includes(word));
-  assert.ok(requests[requests.length - 1].content.includes("-# via Fluxer"));
+  // No visible platform marker on any part.
+  for (const request of requests) assert.ok(!/via\s+(Discord|Fluxer|Mooted)/i.test(request.content));
 });
 
 test("Discord webhook falls back and sends one permission notice when forbidden", async () => {
@@ -244,7 +246,21 @@ test("Relay quote, split and username helpers keep text safe", () => {
     assert.deepEqual(decodeRelayTag(part.content), { source: "fluxer", message_id: "m1" });
   }
   assert.ok(built[0].content.startsWith("> **Alice**\n> quoted\n"));
-  assert.ok(built[built.length - 1].content.includes("-# via Fluxer"));
+  for (const part of built) assert.ok(!/via\s+(Discord|Fluxer|Mooted)/i.test(part.content));
+});
+
+test("Loop protection skips webhook, bot and system messages without a visible marker", () => {
+  assert.equal(isRelayLoopMessage({ webhookId: "wh1" }), true);
+  assert.equal(isRelayLoopMessage({ webhook_id: "wh2" }), true);
+  assert.equal(isRelayLoopMessage({ webhookId: 12 }), true);
+  assert.equal(isRelayLoopMessage({ authorBot: true }), true);
+  assert.equal(isRelayLoopMessage({ authorBot: 1 }), true);
+  assert.equal(isRelayLoopMessage({ system: true }), true);
+  assert.equal(isRelayLoopMessage({ webhookId: null, authorBot: false, system: false }), false);
+  assert.equal(isRelayLoopMessage({ webhookId: "", authorBot: 0 }), false);
+  assert.equal(isRelayLoopMessage({}), false);
+  // A normal user message is still relayed.
+  assert.equal(isRelayLoopMessage({ webhookId: null, authorBot: false, system: false }), false);
 });
 
 test("Store saves, reads and clears per-channel webhooks", () => {

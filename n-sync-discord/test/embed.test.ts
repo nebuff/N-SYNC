@@ -23,12 +23,13 @@ function makePayload(overrides: Partial<RelayPayload> = {}): RelayPayload {
   };
 }
 
-test("Discord embed shows the author, avatar, platform marker and text", () => {
+test("Discord embed shows the author, avatar and text with no visible platform marker", () => {
   const payload = makePayload();
   const embed = buildDiscordRelayEmbed(payload);
   assert.equal(embed.author.name, "Sam");
   assert.equal(embed.author.icon_url, "https://cdn.example.com/avatars/sam.png");
-  assert.equal(embed.footer.text, "via Fluxer");
+  assert.equal("footer" in embed, false);
+  assert.ok(!embed.description.includes("via "));
   assert.equal(embed.color, 0x4641d9);
   assert.equal(embed.timestamp, payload.created_at);
   assert.ok(embed.description.includes("hello from Fluxer"));
@@ -130,7 +131,7 @@ test("Discord embed truncates long text, reply quotes and names safely", () => {
   const total =
     embed.author.name.length +
     embed.description.length +
-    embed.footer.text.length +
+    (embed.footer?.text.length ?? 0) +
     (embed.fields ?? []).reduce((sum, field) => sum + field.name.length + field.value.length, 0);
   assert.ok(total <= EMBED_LIMITS.total);
 });
