@@ -1,0 +1,42 @@
+services:
+  discord:
+    build:
+      context: .
+      dockerfile: n-sync-discord/Dockerfile
+    container_name: n-sync-discord
+    env_file: .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  fluxer:
+    build:
+      context: .
+      dockerfile: n-sync-fluxer/Dockerfile
+    container_name: n-sync-fluxer
+    env_file: .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  mooted:
+    build:
+      context: .
+      dockerfile: n-sync-mooted/Dockerfile
+    container_name: n-sync-mooted
+    env_file: .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

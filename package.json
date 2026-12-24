@@ -1,0 +1,16 @@
+{
+  "name": "n-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Small message bridge between Discord, Fluxer and Mooted.",
+  "license": "MIT",
+  "workspaces": [
+    "n-sync-discord",
+    "n-sync-fluxer",
+    "n-sync-mooted"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  }
+}
