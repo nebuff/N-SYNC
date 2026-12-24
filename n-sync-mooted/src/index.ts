@@ -13,6 +13,7 @@ import {
   RelayDispatcher,
   RelayReceiver,
   relayTargets,
+  stripRelayDecorations,
   stripRelayTag,
 } from "./core.js";
 import type { Platform, RelayAttachment, RelayDestination, RelayPayload, RelayReply } from "./core.js";
@@ -129,7 +130,7 @@ interface ReplyQuote {
 function quoteFromMootedMessage(target: MootedMessage): ReplyQuote {
   const embedded = (target.embeds ?? []).find((embed) => embed?.author?.name);
   if (embedded?.author?.name) {
-    const text = stripRelayTag(embedded.description ?? "").trim();
+    const text = stripRelayDecorations(embedded.description ?? "");
     const icon = embedded.author.icon_url ?? "";
     return {
       author_name: embedded.author.name,
@@ -138,7 +139,7 @@ function quoteFromMootedMessage(target: MootedMessage): ReplyQuote {
     };
   }
   const author = target.author;
-  const text = stripRelayTag(target.content ?? "").trim();
+  const text = stripRelayDecorations(target.content ?? "");
   return {
     author_name: author?.displayName || author?.username || "unknown",
     ...(isHttpUrl(author?.avatarUrl) ? { author_avatar_url: author.avatarUrl } : {}),

@@ -2,7 +2,6 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type Platform = "discord" | "fluxer" | "mooted";
-
 export interface ServerRow {
   platform: Platform;
   guild_id: string;
@@ -34,6 +33,14 @@ export interface ChannelSyncInput {
   name: string;
   can_view: boolean;
   can_send: boolean;
+}
+
+export interface WebhookRow {
+  platform: Platform;
+  guild_id: string;
+  channel_id: string;
+  webhook_id: string;
+  token: string;
 }
 
 export interface LinkResult {
@@ -163,6 +170,15 @@ export class Store {
         platform TEXT NOT NULL,
         guild_id TEXT NOT NULL,
         channel_id TEXT NOT NULL,
+        PRIMARY KEY (platform, guild_id, channel_id)
+      );
+      CREATE TABLE IF NOT EXISTS webhooks (
+        platform TEXT NOT NULL,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        webhook_id TEXT NOT NULL,
+        token TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
         PRIMARY KEY (platform, guild_id, channel_id)
       );
     `);
@@ -337,8 +353,41 @@ export class Store {
     this.unlinkServer(platform, guildId);
     this.tx(() => {
       this.db.prepare("DELETE FROM channels WHERE platform = ? AND guild_id = ?").run(platform, guildId);
+      this.db.prepare("DELETE FROM webhooks WHERE platform = ? AND guild_id = ?").run(platform, guildId);
       this.db.prepare("DELETE FROM servers WHERE platform = ? AND guild_id = ?").run(platform, guildId);
     });
+  }
+
+  // Per-channel relay webhook cache (Discord and Fluxer).
+  getWebhook(platform: Platform, guildId: string, channelId: string): WebhookRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT platform, guild_id, channel_id, webhook_id, token FROM webhooks WHERE platform = ? AND guild_id = ? AND channel_id = ?",
+      )
+      .get(platform, guildId, channelId) as WebhookRow | undefined;
+  }
+
+  saveWebhook(input: {
+    platform: Platform;
+    guildId: string;
+    channelId: string;
+    webhookId: string;
+    token: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhooks (platform, guild_id, channel_id, webhook_id, token, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(platform, guild_id, channel_id)
+         DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token, updated_at = excluded.updated_at`,
+      )
+      .run(input.platform, input.guildId, input.channelId, input.webhookId, input.token, this.now());
+  }
+
+  deleteWebhook(platform: Platform, guildId: string, channelId: string): void {
+    this.db
+      .prepare("DELETE FROM webhooks WHERE platform = ? AND guild_id = ? AND channel_id = ?")
+      .run(platform, guildId, channelId);
   }
 
   syncChannels(input: {

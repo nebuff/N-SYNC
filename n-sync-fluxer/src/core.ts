@@ -437,6 +437,278 @@ export function buildRelayEmbed(payload: RelayPayload, options: RelayEmbedOption
   };
 }
 
+export const WEBHOOK_USERNAME_LIMIT = 80;
+
+// Webhook usernames are 1-80 characters on Discord and Fluxer.
+export function webhookUsername(name: string): string {
+  const clean = (name ?? "").replace(/\s+/g, " ").trim() || "unknown";
+  return truncateText(clean, WEBHOOK_USERNAME_LIMIT).slice(0, WEBHOOK_USERNAME_LIMIT) || "unknown";
+}
+
+// Remove relay decorations from a message text: the hidden tag, a leading quote block
+// and the short origin marker line. Used so a one-level reply quote shows only the text.
+export function stripRelayDecorations(text: string): string {
+  const clean = stripRelayTag(text ?? "");
+  const lines = clean.split(/\r?\n/);
+  let start = 0;
+  while (start < lines.length && /^\s*>\s?/.test(lines[start])) start++;
+  let end = lines.length;
+  while (end > start) {
+    const line = lines[end - 1].trim();
+    if (!line || /^-#\s*via\s+/i.test(line)) end--;
+    else break;
+  }
+  return lines.slice(start, end).join("\n").trim();
+}
+
+// Draw a one-level reply quote as a markdown blockquote box: quoted author name and text.
+export function buildReplyQuoteBlock(reply: RelayReply | null | undefined, maxLength = 600): string {
+  if (!reply) return "";
+  const author = (reply.author_name ?? "").replace(/\s+/g, " ").trim() || "a message";
+  const body = stripRelayDecorations(reply.content ?? "") || "(no text)";
+  const lines = [
+    `> **${truncateText(author, 80)}**`,
+    ...body.split(/\r?\n/).map((line) => (line.trim() ? `> ${line}` : ">")),
+  ];
+  const block = lines.join("\n");
+  return block.length <= maxLength ? block : truncateText(block, maxLength);
+}
+
+// Split text into parts that fit maxLength (UTF-16 length). Break on a newline or space when
+// possible and never split a surrogate pair. No text is dropped.
+export function splitMessageText(text: string, maxLength: number): string[] {
+  if (maxLength <= 0) return [text];
+  if (text.length <= maxLength) return [text];
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > maxLength) {
+    let cut = 0;
+    let lastBreak = -1;
+    for (const char of Array.from(rest)) {
+      const next = cut + char.length;
+      if (next > maxLength) break;
+      cut = next;
+      if (char === "\n" || char === " ") lastBreak = cut;
+    }
+    if (cut === 0) cut = Array.from(rest)[0]?.length ?? 1;
+    let end = cut;
+    if (lastBreak > Math.floor(maxLength * 0.6)) end = lastBreak;
+    const raw = rest.slice(0, end);
+    const chunk = raw.replace(/\s+$/, "");
+    const remainder = rest.slice(end).replace(/^\s+/, "");
+    if (!chunk && !remainder) break;
+    chunks.push(chunk || raw);
+    rest = remainder;
+  }
+  if (rest) chunks.push(rest);
+  return chunks.length ? chunks : [""];
+}
+
+export interface RelayWebhookOptions {
+  maxLength: number;
+  extraLines?: string[];
+  marker?: boolean;
+}
+
+export interface RelayWebhookPart {
+  content: string;
+}
+
+// Build the message content parts for a relayed webhook message. The first part starts with the
+// one-level reply quote box. Every part ends with the hidden origin tag for loop protection and
+// the last part ends with a short origin marker.
+export function buildRelayWebhookParts(payload: RelayPayload, options: RelayWebhookOptions): RelayWebhookPart[] {
+  const maxLength = Math.max(200, Math.floor(options.maxLength));
+  const tag = encodeRelayTag(payload.source, payload.source_message_id);
+  const budget = Math.max(20, maxLength - tag.length);
+  const marker = options.marker === false ? "" : `-# via ${PLATFORM_LABELS[payload.source] ?? payload.source}`;
+  const body = stripRelayDecorations(payload.content ?? "");
+  const extras = (options.extraLines ?? []).map((line) => line.trim()).filter(Boolean);
+  const main = [body, ...extras].filter(Boolean).join("\n");
+
+  const quote = buildReplyQuoteBlock(payload.reply_to, Math.min(600, Math.max(40, budget - 40)));
+  const parts: string[] = [];
+  if (quote) {
+    const firstBudget = Math.max(20, budget - quote.length - 1);
+    if (main) {
+      const pieces = splitMessageText(main, firstBudget);
+      parts.push(`${quote}\n${pieces[0]}`);
+      for (const piece of pieces.slice(1)) parts.push(...splitMessageText(piece, budget));
+    } else {
+      parts.push(quote);
+    }
+  } else if (main) {
+    parts.push(...splitMessageText(main, budget));
+  }
+  if (!parts.length) parts.push("");
+
+  if (marker) {
+    const lastIndex = parts.length - 1;
+    const last = parts[lastIndex];
+    if (!last) parts[lastIndex] = marker;
+    else if (last.length + 1 + marker.length <= budget) parts[lastIndex] = `${last}\n${marker}`;
+    else parts.push(marker);
+  }
+  return parts.map((part) => ({ content: `${part}${tag}` }));
+}
+
+export interface WebhookRecord {
+  id: string;
+  token: string;
+}
+
+export interface WebhookStore {
+  getWebhook(
+    platform: Platform,
+    guildId: string,
+    channelId: string,
+  ): { webhook_id: string; token: string } | undefined;
+  saveWebhook(input: {
+    platform: Platform;
+    guildId: string;
+    channelId: string;
+    webhookId: string;
+    token: string;
+  }): void;
+  deleteWebhook(platform: Platform, guildId: string, channelId: string): void;
+}
+
+export interface RelayOutgoingFile {
+  name: string;
+  data: Buffer;
+  contentType?: string;
+}
+
+export interface WebhookSendRequest {
+  username: string;
+  avatarUrl?: string;
+  content: string;
+  files: RelayOutgoingFile[];
+}
+
+// A webhook could not be used (missing permission or creation failed before any part was sent).
+// The caller should send the fallback embed so the message still arrives.
+export class WebhookFallbackError extends Error {
+  constructor(
+    message: string,
+    readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = "WebhookFallbackError";
+  }
+}
+
+export interface RelayWebhookSenderOptions<T> {
+  platform: Platform;
+  store: WebhookStore;
+  create(guildId: string, channelId: string): Promise<{ record: WebhookRecord; target: T }>;
+  load(record: WebhookRecord): T;
+  send(target: T, request: WebhookSendRequest): Promise<{ id: string }>;
+  isGone(error: unknown): boolean;
+  isForbidden(error: unknown): boolean;
+  notify(channelId: string): Promise<void>;
+}
+
+// Shared per-channel webhook cache and delivery. The webhook is created once per channel and
+// saved in the database. A deleted webhook is created again on the next message.
+export class RelayWebhookSender<T> {
+  private readonly notified = new Set<string>();
+
+  constructor(private readonly options: RelayWebhookSenderOptions<T>) {}
+
+  // Send the short permission notice once in a channel for this run.
+  async notifyMissingPermission(channelId: string): Promise<void> {
+    if (this.notified.has(channelId)) return;
+    this.notified.add(channelId);
+    try {
+      await this.options.notify(channelId);
+    } catch (error) {
+      this.notified.delete(channelId);
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[n-sync:${this.options.platform}] could not send the webhook permission notice: ${message}`);
+    }
+  }
+
+  // Send the message as the origin sender through the channel webhook. Returns the id of the
+  // first sent part. Throws WebhookFallbackError when no part was sent and the caller should
+  // use the embed fallback.
+  async deliver(
+    payload: RelayPayload,
+    guildId: string,
+    channelId: string,
+    files: RelayOutgoingFile[],
+    options: { maxLength: number; extraLines?: string[] },
+  ): Promise<string> {
+    const o = this.options;
+    const parts = buildRelayWebhookParts(payload, {
+      maxLength: options.maxLength,
+      ...(options.extraLines?.length ? { extraLines: options.extraLines } : {}),
+    });
+    const username = webhookUsername(payload.author.name);
+    const avatarUrl = isHttpUrl(payload.author.avatar_url) ? payload.author.avatar_url.trim() : undefined;
+
+    const createTarget = async (): Promise<T> => {
+      try {
+        const created = await o.create(guildId, channelId);
+        o.store.saveWebhook({
+          platform: o.platform,
+          guildId,
+          channelId,
+          webhookId: created.record.id,
+          token: created.record.token,
+        });
+        return created.target;
+      } catch (error) {
+        if (o.isForbidden(error)) {
+          await this.notifyMissingPermission(channelId);
+          throw new WebhookFallbackError("missing Manage Webhooks permission", error);
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        throw new WebhookFallbackError(`webhook creation failed: ${message}`, error);
+      }
+    };
+
+    let target: T | undefined;
+    const stored = o.store.getWebhook(o.platform, guildId, channelId);
+    if (stored) target = o.load({ id: stored.webhook_id, token: stored.token });
+    if (target === undefined) target = await createTarget();
+
+    let firstId = "";
+    for (let index = 0; index < parts.length; index++) {
+      const request: WebhookSendRequest = {
+        username,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        content: parts[index].content,
+        files: index === 0 ? files : [],
+      };
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const sent = await o.send(target, request);
+          if (index === 0) firstId = sent.id;
+          break;
+        } catch (error) {
+          if (o.isGone(error) && attempt === 0) {
+            o.store.deleteWebhook(o.platform, guildId, channelId);
+            target = await createTarget();
+            continue;
+          }
+          if (o.isForbidden(error) && attempt === 0) {
+            o.store.deleteWebhook(o.platform, guildId, channelId);
+            await this.notifyMissingPermission(channelId);
+            throw new WebhookFallbackError("webhook send forbidden", error);
+          }
+          if (index === 0) {
+            const message = error instanceof Error ? error.message : String(error);
+            throw new WebhookFallbackError(`webhook send failed: ${message}`, error);
+          }
+          throw error;
+        }
+      }
+    }
+    return firstId;
+  }
+}
+
 export function formatRelayedContent(payload: RelayPayload, extraLines: string[] = []): string {
   const author = payload.author.name.trim() || "unknown";
   const body = stripRelayTag(payload.content ?? "").trim();
